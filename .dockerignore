@@ -21,3 +21,8 @@
 # Re-include the prebuilt Go binaries copied into the worker/controller images.
 !bin/bridge
 !bin/manager
+
+# Re-include the baked-in pi-memory extension and locked dependencies.
+!internal/bridge/pi-extension/memory/index.ts
+!internal/bridge/pi-extension/memory/package.json
+!internal/bridge/pi-extension/memory/package-lock.json

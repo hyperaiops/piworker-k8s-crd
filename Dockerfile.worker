@@ -21,7 +21,7 @@ RUN apt-get update \
 # Use the npmmirror.com registry; the default registry.npmjs.org is unreachable here.
 RUN npm config set registry https://registry.npmmirror.com
 
-RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.4.0
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.6.1
 
 RUN groupadd -g 10001 pi && useradd -m -d /home/pi -u 10001 -g 10001 pi
 
@@ -31,7 +31,13 @@ COPY bin/bridge /usr/local/bin/bridge
 # emptyDir mounted at /home/pi. The bridge symlinks it into the writable Pi
 # agent dir (<home>/.pi/agent/extensions/litellm) at startup.
 COPY internal/bridge/pi-extension/litellm /opt/pi-extensions/litellm
-RUN cd /opt/pi-extensions/litellm && npm ci --ignore-scripts \
+RUN cd /opt/pi-extensions/litellm && npm ci --ignore-scripts
+
+# Bake the pi-memory extension the same way. The pod has no npm registry access
+# and a read-only root filesystem, so `pi install npm:@amaster.ai/pi-memory`
+# cannot run at runtime; the package must be installed at image build time.
+COPY internal/bridge/pi-extension/memory /opt/pi-extensions/memory
+RUN cd /opt/pi-extensions/memory && npm ci --ignore-scripts \
   && chown -R pi:pi /opt/pi-extensions
 
 RUN mkdir -p /workspace /tmp && chown -R pi:pi /workspace

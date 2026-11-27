@@ -1,0 +1,20 @@
+{
+  "name": "pi-extension-memory",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "clean": "echo 'nothing to clean'",
+    "build": "echo 'nothing to build'",
+    "check": "echo 'nothing to check'"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "dependencies": {
+    "@amaster.ai/pi-memory": "0.1.41",
+    "proper-lockfile": "^4.1.2"
+  }
+}
