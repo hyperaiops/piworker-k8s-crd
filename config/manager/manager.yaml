@@ -67,8 +67,6 @@ spec:
           - --health-probe-bind-address=:8081
           - --worker-image=$(WORKER_IMAGE)
           - --worker-image-pull-secret=$(WORKER_IMAGE_PULL_SECRET)
-          - --ingress-domain=$(INGRESS_DOMAIN)
-          - --ingress-tls-secret=$(INGRESS_TLS_SECRET)
           - --nfs-server=$(NFS_SERVER)
           - --nfs-share=$(NFS_SHARE)
         env:
@@ -76,15 +74,11 @@ spec:
           value: ccr.ccs.tencentyun.com/vcaas/piworker-worker:v0.1.2
         - name: WORKER_IMAGE_PULL_SECRET
           value: pull-secret
-        - name: INGRESS_DOMAIN
-          value: agents.vibe-coding.host
-        - name: INGRESS_TLS_SECRET
-          value: ""
         - name: NFS_SERVER
           value: 10.0.0.10
         - name: NFS_SHARE
           value: /mnt/nfs
-        image: ccr.ccs.tencentyun.com/vcaas/piworker-controller:v0.1.2
+        image: controller:latest
         name: manager
         ports:
         - containerPort: 8081

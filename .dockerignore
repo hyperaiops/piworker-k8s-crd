@@ -13,6 +13,9 @@
 !go.mod
 !go.sum
 
+# Include the system prompt embedded in the Go bridge binary.
+!internal/bridge/constitution.md
+
 # Re-include the baked-in Pi LiteLLM provider extension and locked dependencies.
 !internal/bridge/pi-extension/litellm/index.ts
 !internal/bridge/pi-extension/litellm/package.json

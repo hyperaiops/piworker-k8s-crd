@@ -65,8 +65,6 @@ func main() {
 	var tlsOpts []func(*tls.Config)
 	var workerImage string
 	var workerImagePullSecret string
-	var ingressDomain string
-	var ingressTLSSecret string
 	var nfsServer string
 	var nfsShare string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -80,12 +78,9 @@ func main() {
 	flag.StringVar(&workerImagePullSecret, "worker-image-pull-secret", "",
 		"Name of a same-namespace Secret of type kubernetes.io/dockerconfigjson the worker pod uses "+
 			"to pull --worker-image from a private registry (e.g. ghcr.io). Optional.")
-	flag.StringVar(&ingressDomain, "ingress-domain", "",
-		"The wildcard base domain used to generate per-PiWorker public hosts, e.g. agents.example.com. "+
-			"Cluster DNS and TLS must cover *.<ingress-domain>. Required.")
-	flag.StringVar(&ingressTLSSecret, "ingress-tls-secret", "",
-		"Default same-namespace TLS Secret name covering the wildcard domain, used when a PiWorker "+
-			"does not specify spec.ingress.tlsSecretName.")
+	// Retain the old flags for compatibility with existing deployments. They are no-ops.
+	flag.String("ingress-domain", "", "Deprecated: ignored; the operator no longer creates ingress routes.")
+	flag.String("ingress-tls-secret", "", "Deprecated: ignored; the operator no longer creates ingress routes.")
 	flag.StringVar(&nfsServer, "nfs-server", "",
 		"Hostname of the NFS server backing agent workspaces, e.g. nfs.example.com. When set "+
 			"together with --nfs-share, each worker Pod mounts <nfs-share>/<PiWorker.name> at /workspace "+
@@ -115,8 +110,8 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	if workerImage == "" || ingressDomain == "" {
-		setupLog.Error(nil, "--worker-image and --ingress-domain are required")
+	if workerImage == "" {
+		setupLog.Error(nil, "--worker-image is required")
 		os.Exit(1)
 	}
 
@@ -218,8 +213,6 @@ func main() {
 		Config: controller.Config{
 			WorkerImage:           workerImage,
 			WorkerImagePullSecret: workerImagePullSecret,
-			IngressDomain:         ingressDomain,
-			TLSSecretName:         ingressTLSSecret,
 			NFSServer:             nfsServer,
 			NFSShare:              nfsShare,
 		},

@@ -18,11 +18,18 @@ package bridge
 
 import (
 	"context"
+	_ "embed"
 	"io"
 	"os"
 	"os/exec"
 	"time"
 )
+
+// constitution is appended to Pi's system prompt as behavioral guidance; it is not a
+// resource or RPC access-control mechanism.
+//
+//go:embed constitution.md
+var constitution string
 
 // PiAgentConfig configures the Pi RPC subprocess launched by PiAgentFactory.
 type PiAgentConfig struct {
@@ -61,6 +68,7 @@ func PiAgentFactory(cfg PiAgentConfig) AgentFactory {
 		}
 		args = append(args, "--provider", "litellm")
 		args = append(args, "--model", cfg.Model)
+		args = append(args, "--append-system-prompt", constitution)
 
 		cmd := exec.CommandContext(ctx, cfg.Binary, args...)
 		cmd.Dir = cfg.WorkspaceDir

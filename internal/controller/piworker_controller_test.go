@@ -36,11 +36,7 @@ import (
 	ubiv1alpha1 "github.com/yfxue/pi-agent-operator/api/v1alpha1"
 )
 
-const (
-	testWorkerImage   = "piworker-worker:test"
-	testIngressDomain = "agents.test.example.com"
-	testTLSSecret     = "wildcard-tls"
-)
+const testWorkerImage = "piworker-worker:test"
 
 var _ = Describe("PiWorker Controller", func() {
 	Context("When reconciling a resource", func() {
@@ -74,9 +70,6 @@ var _ = Describe("PiWorker Controller", func() {
 						Auth: ubiv1alpha1.PiAuthSpec{
 							AllowedOrigins: []string{"https://console.example.com"},
 						},
-						Ingress: ubiv1alpha1.IngressSpec{
-							TLSSecretName: testTLSSecret,
-						},
 					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -97,11 +90,7 @@ var _ = Describe("PiWorker Controller", func() {
 			controllerReconciler := &PiWorkerReconciler{
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
-				Config: Config{
-					WorkerImage:   testWorkerImage,
-					IngressDomain: testIngressDomain,
-					TLSSecretName: testTLSSecret,
-				},
+				Config: Config{WorkerImage: testWorkerImage},
 			}
 
 			result, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
@@ -112,13 +101,11 @@ var _ = Describe("PiWorker Controller", func() {
 			By("reading back the PiWorker to inspect generated status")
 			piworker := &ubiv1alpha1.PiWorker{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
-			Expect(piworker.Status.Host).To(HavePrefix("pw-"))
-			Expect(piworker.Status.Host).To(HaveSuffix("." + testIngressDomain))
-			Expect(piworker.Status.Endpoint).To(HavePrefix("wss://"))
-			Expect(piworker.Status.Endpoint).To(HaveSuffix("/v1/rpc"))
+			Expect(piworker.Status.Host).To(BeEmpty())
 			Expect(piworker.Status.WorkloadName).NotTo(BeEmpty())
 			Expect(piworker.Status.ServiceName).NotTo(BeEmpty())
-			Expect(piworker.Status.IngressName).NotTo(BeEmpty())
+			Expect(piworker.Status.Endpoint).To(Equal(fmt.Sprintf("ws://%s.%s.svc:8080/v1/rpc", piworker.Status.ServiceName, resourceNamespace)))
+			Expect(piworker.Status.IngressName).To(BeEmpty())
 
 			By("verifying the controller auto-generated a bearer token Secret and recorded its ref")
 			Expect(piworker.Status.BearerTokenSecretRef.Name).NotTo(BeEmpty())
@@ -180,40 +167,38 @@ var _ = Describe("PiWorker Controller", func() {
 			Expect(svc.Spec.Ports).To(HaveLen(1))
 			Expect(svc.Spec.Ports[0].Port).To(Equal(int32(8080)))
 
-			By("verifying the Ingress was created with the generated host")
+			By("verifying no Ingress was created")
 			ing := &networkingv1.Ingress{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      piworker.Status.IngressName,
-				Namespace: resourceNamespace,
-			}, ing)).To(Succeed())
-			Expect(ing.Spec.Rules).To(HaveLen(1))
-			Expect(ing.Spec.Rules[0].Host).To(Equal(piworker.Status.Host))
-			Expect(ing.Spec.Rules[0].HTTP.Paths[0].Path).To(Equal("/v1/rpc"))
-			Expect(ing.Spec.TLS).To(HaveLen(1))
-			Expect(ing.Spec.TLS[0].SecretName).To(Equal(testTLSSecret))
+			err = k8sClient.Get(ctx, types.NamespacedName{
+				Name: resourceNames(piworker).ingress, Namespace: resourceNamespace,
+			}, ing)
+			Expect(errors.IsNotFound(err)).To(BeTrue())
 
 			By("verifying owner references link children to the PiWorker")
 			Expect(dep.OwnerReferences).To(HaveLen(1))
 			Expect(dep.OwnerReferences[0].UID).To(Equal(piworker.UID))
 			Expect(svc.OwnerReferences).To(HaveLen(1))
-			Expect(ing.OwnerReferences).To(HaveLen(1))
 
-			By("verifying a second reconcile is idempotent and keeps the host stable")
-			prevHost := piworker.Status.Host
-			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			By("verifying a second reconcile keeps the Service and Deployment stable")
+			prevEndpoint := piworker.Status.Endpoint
+			prevDeploymentVersion := dep.ResourceVersion
+			prevServiceVersion := svc.ResourceVersion
+			result, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Requeue).To(BeFalse())
 			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
-			Expect(piworker.Status.Host).To(Equal(prevHost))
-
-			// Avoid the controller-runtime requeue on requeue:true by waiting briefly.
-			_ = result
+			Expect(piworker.Status.Endpoint).To(Equal(prevEndpoint))
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dep.Name, Namespace: resourceNamespace}, dep)).To(Succeed())
+			Expect(dep.ResourceVersion).To(Equal(prevDeploymentVersion))
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: resourceNamespace}, svc)).To(Succeed())
+			Expect(svc.ResourceVersion).To(Equal(prevServiceVersion))
 		})
 
 		It("should set a container port matching the Service target", func() {
 			controllerReconciler := &PiWorkerReconciler{
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
-				Config: Config{WorkerImage: testWorkerImage, IngressDomain: testIngressDomain},
+				Config: Config{WorkerImage: testWorkerImage},
 			}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
@@ -230,18 +215,6 @@ var _ = Describe("PiWorker Controller", func() {
 			}, dep)).To(Succeed())
 			Expect(dep.Spec.Template.Spec.Containers[0].Ports[0].Name).To(Equal(svc.Spec.Ports[0].TargetPort.String()))
 			Expect(intstr.FromString(dep.Spec.Template.Spec.Containers[0].Ports[0].Name)).To(Equal(svc.Spec.Ports[0].TargetPort))
-		})
-	})
-
-	Context("host generation", func() {
-		It("produces unique random hosts under the domain", func() {
-			h1, err := generateHost(testIngressDomain)
-			Expect(err).NotTo(HaveOccurred())
-			h2, err := generateHost(testIngressDomain)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(h1).To(HavePrefix("pw-"))
-			Expect(h1).To(HaveSuffix("." + testIngressDomain))
-			Expect(h1).NotTo(Equal(h2))
 		})
 	})
 

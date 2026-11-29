@@ -22,7 +22,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -215,6 +215,73 @@ func TestDesiredDeploymentPiEnvironment(t *testing.T) {
 	}
 }
 
+func TestDesiredDeploymentTmpSizeLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		pvc  string
+		cfg  Config
+	}{
+		{name: "emptyDir"},
+		{name: "pvc", pvc: "workspace-pvc"},
+		{name: "nfs", cfg: Config{NFSServer: "nfs.example.com", NFSShare: "/share"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := newTestPiWorker("agent", "uid-1")
+			pw.Spec.Workspace.PersistentVolumeClaimName = tc.pvc
+			r := &PiWorkerReconciler{Scheme: runtime.NewScheme(), Config: tc.cfg}
+			dep := r.desiredDeployment(pw, resourceNames(pw))
+			want := resource.MustParse("2Gi")
+			foundTmp, foundHome, foundMount := false, false, false
+			for _, volume := range dep.Spec.Template.Spec.Volumes {
+				switch volume.Name {
+				case "tmp":
+					foundTmp = true
+					if volume.EmptyDir == nil || volume.EmptyDir.Medium != "" || volume.EmptyDir.SizeLimit == nil || volume.EmptyDir.SizeLimit.Cmp(want) != 0 {
+						t.Fatalf("expected disk-backed tmp emptyDir with 2Gi limit, got %+v", volume.VolumeSource)
+					}
+				case "pi-home":
+					foundHome = true
+					if volume.EmptyDir == nil || volume.EmptyDir.SizeLimit != nil {
+						t.Fatalf("home emptyDir should have no size limit, got %+v", volume.VolumeSource)
+					}
+				case "workspace":
+					if volume.EmptyDir != nil && volume.EmptyDir.SizeLimit != nil {
+						t.Fatal("workspace emptyDir should have no size limit")
+					}
+				}
+			}
+			container := dep.Spec.Template.Spec.Containers[0]
+			for _, mount := range container.VolumeMounts {
+				if mount.Name == "tmp" && mount.MountPath == "/tmp" {
+					foundMount = true
+				}
+			}
+			if !foundTmp || !foundHome || !foundMount {
+				t.Fatalf("missing tmp/home volume or tmp mount: %v %v %v", foundTmp, foundHome, foundMount)
+			}
+			if len(container.Resources.Requests) != 2 || len(container.Resources.Limits) != 2 {
+				t.Fatalf("unexpected default resource maps: %+v", container.Resources)
+			}
+			for _, check := range []struct {
+				list corev1.ResourceList
+				name corev1.ResourceName
+				want string
+			}{
+				{container.Resources.Requests, corev1.ResourceCPU, "250m"},
+				{container.Resources.Requests, corev1.ResourceMemory, "512Mi"},
+				{container.Resources.Limits, corev1.ResourceCPU, "2"},
+				{container.Resources.Limits, corev1.ResourceMemory, "2Gi"},
+			} {
+				got, ok := check.list[check.name]
+				if !ok || got.Cmp(resource.MustParse(check.want)) != 0 {
+					t.Errorf("resource %s = %s, want %s", check.name, got.String(), check.want)
+				}
+			}
+		})
+	}
+}
+
 func TestDesiredDeploymentPVCUsesRecreate(t *testing.T) {
 	pw := newTestPiWorker("agent", "uid-1")
 	pw.Spec.Workspace.PersistentVolumeClaimName = "my-pvc"
@@ -247,46 +314,6 @@ func TestDesiredService(t *testing.T) {
 	}
 	if svc.Spec.Selector[labelKeyWorkerUID] != "uid-1" {
 		t.Fatalf("expected UID selector")
-	}
-}
-
-func TestDesiredIngress(t *testing.T) {
-	pw := newTestPiWorker("agent", "uid-1")
-	r := &PiWorkerReconciler{Scheme: runtime.NewScheme(), Config: Config{TLSSecretName: "default-tls"}}
-	n := resourceNames(pw)
-	host := "pw-test.agents.example.com"
-	ing := r.desiredIngress(pw, n, host)
-	if ing.Spec.Rules[0].Host != host {
-		t.Fatalf("expected host %s", host)
-	}
-	if ing.Spec.Rules[0].HTTP.Paths[0].Path != rpcPath {
-		t.Fatalf("expected path %s", rpcPath)
-	}
-	if ing.Spec.TLS[0].SecretName != "wildcard-tls" {
-		t.Fatalf("expected CR TLS secret to take precedence")
-	}
-	if ing.Spec.IngressClassName == nil || *ing.Spec.IngressClassName != "nginx" {
-		t.Fatalf("expected ingress class from spec")
-	}
-}
-
-func TestDesiredIngressFallsBackToManagerDefaultTLS(t *testing.T) {
-	pw := newTestPiWorker("agent", "uid-1")
-	pw.Spec.Ingress.TLSSecretName = ""
-	r := &PiWorkerReconciler{Scheme: runtime.NewScheme(), Config: Config{TLSSecretName: "manager-tls"}}
-	ing := r.desiredIngress(pw, resourceNames(pw), "pw-test.agents.example.com")
-	if ing.Spec.TLS[0].SecretName != "manager-tls" {
-		t.Fatalf("expected manager default TLS secret, got %s", ing.Spec.TLS[0].SecretName)
-	}
-}
-
-func TestDesiredIngressNoTLSWhenUnconfigured(t *testing.T) {
-	pw := newTestPiWorker("agent", "uid-1")
-	pw.Spec.Ingress.TLSSecretName = ""
-	r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
-	ing := r.desiredIngress(pw, resourceNames(pw), "pw-test.agents.example.com")
-	if len(ing.Spec.TLS) != 0 {
-		t.Fatalf("expected no TLS when none configured")
 	}
 }
 
@@ -355,6 +382,3 @@ func TestSanitizeDNS(t *testing.T) {
 
 func hasPrefix(s, p string) bool { return len(s) >= len(p) && s[:len(p)] == p }
 func hasSuffix(s, p string) bool { return len(s) >= len(p) && s[len(s)-len(p):] == p }
-
-// Keep networking import referenced for ingress builder tests.
-var _ networkingv1.Ingress

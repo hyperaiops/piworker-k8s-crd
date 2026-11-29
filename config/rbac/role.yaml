@@ -41,12 +41,9 @@ rules:
   resources:
   - ingresses
   verbs:
-  - create
   - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ubi.pi.dev

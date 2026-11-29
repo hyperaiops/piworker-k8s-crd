@@ -284,28 +284,9 @@ var _ = Describe("Manager", Ordered, func() {
 })
 
 var _ = Describe("PiWorker", Ordered, func() {
-	const (
-		workerName     = "piworker-e2e"
-		litellmSecret  = "litellm-credentials"
-		clientTokenSec = "piworker-client-token"
-		// ingressDomain must match the value configured on the manager via
-		// --ingress-domain in the deployed manifests. Override via kustomize for e2e.
-		ingressDomain = "agents.example.com"
-	)
+	const workerName = "piworker-e2e"
 
 	BeforeAll(func() {
-		By("creating the LiteLLM credentials Secret")
-		cmd := exec.Command("kubectl", "create", "secret", "generic", litellmSecret,
-			"-n", namespace, "--from-literal=api-key=test-litellm-key")
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
-
-		By("creating the client bearer-token Secret")
-		cmd = exec.Command("kubectl", "create", "secret", "generic", clientTokenSec,
-			"-n", namespace, "--from-literal=token=test-client-token")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
-
 		By("applying a PiWorker sample")
 		manifest := fmt.Sprintf(`apiVersion: ubi.pi.dev/v1alpha1
 kind: PiWorker
@@ -316,17 +297,12 @@ spec:
   model: gpt-4.1
   litellm:
     baseURL: http://litellm-proxy.%s.svc.cluster.local:4000/v1
-    apiKeySecretRef:
-      name: %s
-      key: api-key
-  auth:
-    bearerTokenSecretRef:
-      name: %s
-      key: token
-`, workerName, namespace, namespace, litellmSecret, clientTokenSec)
-		cmd = exec.Command("kubectl", "apply", "-f", "-")
+    apiKey: test-litellm-key
+  auth: {}
+`, workerName, namespace, namespace)
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
 		cmd.Stdin = strings.NewReader(manifest)
-		_, err = utils.Run(cmd)
+		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
 	})
 
@@ -334,23 +310,23 @@ spec:
 		By("deleting the PiWorker")
 		cmd := exec.Command("kubectl", "delete", "piworker", workerName, "-n", namespace, "--ignore-not-found=true")
 		_, _ = utils.Run(cmd)
-		By("deleting the Secrets")
-		cmd = exec.Command("kubectl", "delete", "secret", litellmSecret, clientTokenSec,
-			"-n", namespace, "--ignore-not-found=true")
-		_, _ = utils.Run(cmd)
 	})
 
-	It("should reconcile a Deployment, Service, and Ingress for the PiWorker", func() {
-		By("waiting for the PiWorker to report a generated host")
-		verifyHost := func(g Gomega) {
+	It("should reconcile an internal Service and token without an Ingress", func() {
+		By("waiting for the PiWorker to report its internal endpoint")
+		verifyEndpoint := func(g Gomega) {
 			cmd := exec.Command("kubectl", "get", "piworker", workerName, "-n", namespace,
-				"-o", "jsonpath={.status.host}")
-			out, err := utils.Run(cmd)
+				"-o", "jsonpath={.status.serviceName}")
+			service, err := utils.Run(cmd)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(out).To(HavePrefix("pw-"))
-			g.Expect(out).To(HaveSuffix("." + ingressDomain))
+			g.Expect(service).NotTo(BeEmpty())
+			cmd = exec.Command("kubectl", "get", "piworker", workerName, "-n", namespace,
+				"-o", "jsonpath={.status.endpoint}")
+			endpoint, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(endpoint).To(Equal(fmt.Sprintf("ws://%s.%s.svc:8080/v1/rpc", service, namespace)))
 		}
-		Eventually(verifyHost, 2*time.Minute, time.Second).Should(Succeed())
+		Eventually(verifyEndpoint, 2*time.Minute, time.Second).Should(Succeed())
 
 		By("verifying a Deployment was created")
 		verifyDeployment := func(g Gomega) {
@@ -374,16 +350,31 @@ spec:
 		}
 		Eventually(verifyService, 2*time.Minute, time.Second).Should(Succeed())
 
-		By("verifying an Ingress was created with the generated host")
-		verifyIngress := func(g Gomega) {
+		By("verifying the generated bearer token Secret")
+		verifyToken := func(g Gomega) {
+			cmd := exec.Command("kubectl", "get", "piworker", workerName, "-n", namespace,
+				"-o", "jsonpath={.status.bearerTokenSecretRef.name}")
+			secret, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(secret).NotTo(BeEmpty())
+			cmd = exec.Command("kubectl", "get", "secret", secret, "-n", namespace,
+				"-o", "jsonpath={.data.token}")
+			token, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(token).NotTo(BeEmpty())
+		}
+		Eventually(verifyToken, 2*time.Minute, time.Second).Should(Succeed())
+
+		By("verifying no Ingress is created")
+		verifyNoIngress := func(g Gomega) {
 			cmd := exec.Command("kubectl", "get", "ingress", "-n", namespace,
 				"-l", "ubi.pi.dev/piworker-name="+workerName,
-				"-o", "jsonpath={.items[0].spec.rules[0].host}")
+				"-o", "jsonpath={.items[*].metadata.name}")
 			out, err := utils.Run(cmd)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(out).To(HavePrefix("pw-"))
+			g.Expect(out).To(BeEmpty())
 		}
-		Eventually(verifyIngress, 2*time.Minute, time.Second).Should(Succeed())
+		Consistently(verifyNoIngress, 5*time.Second, time.Second).Should(Succeed())
 	})
 })
 

@@ -150,6 +150,19 @@ func TestAuthenticateRejectsBadToken(t *testing.T) {
 	}
 }
 
+func TestAuthenticateRejectsEmptyTokenFile(t *testing.T) {
+	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, " \n", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
+	req.Header.Set("Authorization", "Bearer "+string(rune(0x00a0)))
+	rr := httptest.NewRecorder()
+	if srv.authenticate(rr, req) {
+		t.Fatal("an empty token file must never authenticate a request")
+	}
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for empty token file, got %d", rr.Code)
+	}
+}
+
 func TestAuthenticateAcceptsGoodToken(t *testing.T) {
 	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)

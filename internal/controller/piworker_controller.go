@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -25,7 +26,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -35,7 +38,7 @@ import (
 )
 
 // PiWorkerReconciler reconciles a PiWorker object into a hardened Pi coding-agent workload
-// exposed through an authenticated WebSocket endpoint behind a per-instance Ingress.
+// exposed through an authenticated WebSocket endpoint on a per-instance Service.
 type PiWorkerReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -47,13 +50,12 @@ type PiWorkerReconciler struct {
 // +kubebuilder:rbac:groups=ubi.pi.dev,resources=piworkers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// Reconcile moves the cluster toward the desired state for a single PiWorker: it generates
-// a stable random host, reconciles an owned Deployment, Service, and Ingress, and reports
-// status conditions derived from the child resources.
+// Reconcile removes legacy owned Ingresses, reconciles the Deployment and Service,
+// and reports status conditions derived from the child resources.
 func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
@@ -67,60 +69,41 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	n := resourceNames(piworker)
 
-	// Reconcile the auto-generated client bearer token Secret FIRST. The CRD marks
-	// status.bearerTokenSecretRef as required (minLength 1), so any Status().Update
-	// that carries an empty bearerTokenSecretRef is rejected by the API server and
-	// the reconciler loops forever. Generating the token secret before writing
-	// status guarantees bearerTokenSecretRef is populated on the first status write.
-	if err := r.reconcileTokenSecret(ctx, piworker, n); err != nil {
-		return ctrl.Result{}, err
+	// Cleanup must precede even Secret operations, which may themselves fail. Retain the
+	// saved legacy name until both candidates have been checked and deletion is verified.
+	requeue := r.cleanupLegacyIngresses(ctx, piworker, n.ingress, piworker.Status.IngressName)
+	if requeue == nil {
+		piworker.Status.Host = ""
+		piworker.Status.IngressName = ""
+	} else {
+		// The token reconciler may write status before updateStatus runs.
+		setCondition(piworker, "Ready", false)
+		setCondition(piworker, "Degraded", true)
+		setCondition(piworker, "Reconciling", true)
 	}
-
-	// Reconcile the LiteLLM API-key Secret from spec.litellm.apiKey. The key value is
-	// provided by the client in the CR; the controller projects it into the worker Pod
-	// from this controller-owned Secret, which is garbage-collected with the PiWorker.
-	if err := r.reconcileLiteLLMSecret(ctx, piworker, n); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Generate the random host once and persist it before building the Ingress so it is
-	// stable across reconciles.
-	if piworker.Status.Host == "" {
-		host, err := generateHost(r.Config.IngressDomain)
-		if err != nil {
-			logger.Error(err, "failed to generate host")
-			return ctrl.Result{}, err
-		}
-		piworker.Status.Host = host
-		piworker.Status.Endpoint = endpointScheme(piworker, r.Config.TLSSecretName) + "://" + host + rpcPath
-		piworker.Status.WorkloadName = n.deployment
-		piworker.Status.ServiceName = n.service
-		piworker.Status.IngressName = n.ingress
-		if err := r.Status().Update(ctx, piworker); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Ensure status-derived names are populated for older resources.
 	piworker.Status.WorkloadName = n.deployment
 	piworker.Status.ServiceName = n.service
-	piworker.Status.IngressName = n.ingress
-	piworker.Status.Endpoint = endpointScheme(piworker, r.Config.TLSSecretName) + "://" + piworker.Status.Host + rpcPath
+	piworker.Status.Endpoint = fmt.Sprintf("ws://%s.%s.svc:%d%s", n.service, piworker.Namespace, bridgePort, rpcPath)
 
-	var requeue error
+	// The CRD requires a nonempty bearerTokenSecretRef on status writes. Creating the
+	// token first normally populates it before the first status update.
+	secretErr := r.reconcileTokenSecret(ctx, piworker, n)
+	if secretErr == nil {
+		secretErr = r.reconcileLiteLLMSecret(ctx, piworker, n)
+	}
+	requeue = errors.Join(requeue, secretErr)
 
-	if err := r.reconcileDeployment(ctx, piworker, n); err != nil {
-		requeue = err
-	}
-	if err := r.reconcileService(ctx, piworker, n); err != nil && requeue == nil {
-		requeue = err
-	}
-	if err := r.reconcileIngress(ctx, piworker, n); err != nil && requeue == nil {
-		requeue = err
+	var deploymentChanged bool
+	if secretErr == nil {
+		// Attempt both resources even if one fails, but never declare Ready on an error.
+		var deploymentErr error
+		deploymentChanged, deploymentErr = r.reconcileDeployment(ctx, piworker, n)
+		requeue = errors.Join(requeue, deploymentErr)
+		requeue = errors.Join(requeue, r.reconcileService(ctx, piworker, n))
 	}
 
 	// Compute and persist status conditions.
-	if err := r.updateStatus(ctx, piworker, requeue); err != nil {
+	if err := r.updateStatus(ctx, piworker, requeue, deploymentChanged); err != nil {
 		logger.Error(err, "failed to update status")
 		if requeue == nil {
 			requeue = err
@@ -134,12 +117,12 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-func (r *PiWorkerReconciler) reconcileDeployment(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) error {
+func (r *PiWorkerReconciler) reconcileDeployment(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) (bool, error) {
 	dep := r.desiredDeployment(piworker, n)
 	if err := controllerutil.SetControllerReference(piworker, dep, r.Scheme); err != nil {
-		return err
+		return false, err
 	}
-	return r.createOrUpdate(ctx, dep, &appsv1.Deployment{})
+	return r.createOrUpdateWithResult(ctx, dep, &appsv1.Deployment{})
 }
 
 func (r *PiWorkerReconciler) reconcileService(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) error {
@@ -150,12 +133,52 @@ func (r *PiWorkerReconciler) reconcileService(ctx context.Context, piworker *ubi
 	return r.createOrUpdate(ctx, svc, &corev1.Service{})
 }
 
-func (r *PiWorkerReconciler) reconcileIngress(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) error {
-	ing := r.desiredIngress(piworker, n, piworker.Status.Host)
-	if err := controllerutil.SetControllerReference(piworker, ing, r.Scheme); err != nil {
-		return err
+// cleanupLegacyIngresses checks only the deterministic and previously recorded names.
+// A successful DELETE is not proof of removal: finalizers may keep the Ingress alive,
+// so keep retrying until a later GET confirms it is gone (or no longer ours).
+func (r *PiWorkerReconciler) cleanupLegacyIngresses(ctx context.Context, piworker *ubiv1alpha1.PiWorker, deterministicName, savedName string) error {
+	var cleanupErr error
+	seen := map[string]bool{}
+	for _, name := range []string{deterministicName, savedName} {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		ing := &networkingv1.Ingress{}
+		key := client.ObjectKey{Namespace: piworker.Namespace, Name: name}
+		if err := r.Get(ctx, key, ing); err != nil {
+			if !apierrors.IsNotFound(err) {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("get legacy ingress %s: %w", key, err))
+			}
+			continue
+		}
+		owner := metav1.GetControllerOf(ing)
+		if owner == nil || piworker.UID == "" || owner.UID != piworker.UID || owner.Name != piworker.Name || owner.Kind != "PiWorker" || !piWorkerOwnerGroup(owner.APIVersion) {
+			log.FromContext(ctx).Info("warning: leaving legacy ingress not controlled by this PiWorker", "ingress", key)
+			continue
+		}
+		if ing.DeletionTimestamp != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("legacy ingress %s is still deleting", key))
+			continue
+		}
+		if ing.UID == "" || ing.ResourceVersion == "" {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("legacy ingress %s lacks UID or resourceVersion", key))
+			continue
+		}
+		uid, resourceVersion := ing.UID, ing.ResourceVersion
+		err := r.Delete(ctx, ing, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+		if err != nil && !apierrors.IsNotFound(err) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete legacy ingress %s: %w", key, err))
+			continue
+		}
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("waiting to verify legacy ingress %s deletion", key))
 	}
-	return r.createOrUpdate(ctx, ing, &networkingv1.Ingress{})
+	return cleanupErr
+}
+
+func piWorkerOwnerGroup(apiVersion string) bool {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	return err == nil && gv.Group == ubiv1alpha1.GroupVersion.Group
 }
 
 // reconcileTokenSecret ensures a controller-owned Secret holding the auto-generated client
@@ -214,12 +237,22 @@ func (r *PiWorkerReconciler) reconcileLiteLLMSecret(ctx context.Context, piworke
 // object. It relies on controller-runtime's semantic equality via the provided zero-valued
 // existing object type for server-side apply-free mutation.
 func (r *PiWorkerReconciler) createOrUpdate(ctx context.Context, desired client.Object, existing client.Object) error {
+	_, err := r.createOrUpdateWithResult(ctx, desired, existing)
+	return err
+}
+
+// createOrUpdateWithResult also reports a successful creation or patch so status cannot
+// treat a stale cached Deployment as proof that the latest rollout is ready.
+func (r *PiWorkerReconciler) createOrUpdateWithResult(ctx context.Context, desired client.Object, existing client.Object) (bool, error) {
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Create(ctx, desired)
+		if err := r.Create(ctx, desired); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Preserve the runtime object's GVK and metadata uid/resourceVersion; patch the spec.
 	patchBase := existing.DeepCopyObject().(client.Object)
@@ -232,6 +265,22 @@ func (r *PiWorkerReconciler) createOrUpdate(ctx context.Context, desired client.
 	desired.SetResourceVersion(existing.GetResourceVersion())
 	desired.SetUID(existing.GetUID())
 	desired.SetGeneration(existing.GetGeneration())
+	if desiredSvc, ok := desired.(*corev1.Service); ok {
+		if existingSvc, ok := existing.(*corev1.Service); ok {
+			// These values are assigned or defaulted by the API server. Preserve them on
+			// every reconcile rather than attempting to clear immutable Service fields.
+			allocated := existingSvc.Spec.DeepCopy()
+			desiredSvc.Spec.ClusterIP = allocated.ClusterIP
+			desiredSvc.Spec.ClusterIPs = allocated.ClusterIPs
+			desiredSvc.Spec.IPFamilies = allocated.IPFamilies
+			desiredSvc.Spec.IPFamilyPolicy = allocated.IPFamilyPolicy
+			desiredSvc.Spec.InternalTrafficPolicy = allocated.InternalTrafficPolicy
+			if desiredSvc.Spec.SessionAffinity == "" {
+				desiredSvc.Spec.SessionAffinity = allocated.SessionAffinity
+				desiredSvc.Spec.SessionAffinityConfig = allocated.SessionAffinityConfig
+			}
+		}
+	}
 	// Merge labels and annotations.
 	mergedLabels := existing.GetLabels()
 	if mergedLabels == nil {
@@ -243,10 +292,18 @@ func (r *PiWorkerReconciler) createOrUpdate(ctx context.Context, desired client.
 	desired.SetLabels(mergedLabels)
 	if !specEqual(existing, desired) {
 		if err := r.Patch(ctx, desired, client.MergeFrom(patchBase)); err != nil {
-			return fmt.Errorf("patch %s/%s: %w", desired.GetName(), desired.GetNamespace(), err)
+			return false, fmt.Errorf("patch %s/%s: %w", desired.GetName(), desired.GetNamespace(), err)
 		}
+		if before, ok := existing.(*appsv1.Deployment); ok {
+			if after, ok := desired.(*appsv1.Deployment); ok {
+				// The API server may default a missing field back to its previous value.
+				// Only delay readiness when the returned Deployment actually changed.
+				return before.Generation != after.Generation || !reflect.DeepEqual(before.Spec, after.Spec), nil
+			}
+		}
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // specEqual reports whether the controller-managed spec of a and b match, so the
@@ -267,9 +324,6 @@ func specEqual(a, b client.Object) bool {
 	case *corev1.Service:
 		cb, ok := b.(*corev1.Service)
 		return ok && reflect.DeepEqual(ca.Spec, cb.Spec)
-	case *networkingv1.Ingress:
-		cb, ok := b.(*networkingv1.Ingress)
-		return ok && reflect.DeepEqual(ca.Spec, cb.Spec)
 	case *corev1.Secret:
 		cb, ok := b.(*corev1.Secret)
 		return ok && reflect.DeepEqual(ca.StringData, cb.StringData) && reflect.DeepEqual(ca.Data, cb.Data)
@@ -278,25 +332,32 @@ func specEqual(a, b client.Object) bool {
 	}
 }
 
-// updateStatus derives conditions from the owned Deployment and Ingress and writes status.
-func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1alpha1.PiWorker, requeue error) error {
+// updateStatus derives conditions from the owned Deployment and writes status.
+func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1alpha1.PiWorker, requeue error, deploymentChanged bool) error {
 	dep := &appsv1.Deployment{}
 	getErr := r.Get(ctx, client.ObjectKey{Namespace: piworker.Namespace, Name: piworker.Status.WorkloadName}, dep)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
-		return getErr
+		requeue = errors.Join(requeue, getErr)
 	}
 
-	var available bool
+	var available, rolloutComplete bool
 	if getErr == nil {
 		for _, c := range dep.Status.Conditions {
 			if c.Type == appsv1.DeploymentAvailable && c.Status == corev1.ConditionTrue {
 				available = true
 			}
 		}
+		replicas := int32(1)
+		if dep.Spec.Replicas != nil {
+			replicas = *dep.Spec.Replicas
+		}
+		rolloutComplete = dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas == replicas && dep.Status.Replicas == replicas &&
+			dep.Status.AvailableReplicas >= replicas
 	}
 
 	setCondition(piworker, "Available", available)
-	setCondition(piworker, "Ready", available && requeue == nil)
+	setCondition(piworker, "Ready", available && rolloutComplete && !deploymentChanged && requeue == nil)
 	if requeue != nil {
 		setCondition(piworker, "Degraded", true)
 	} else {
@@ -305,7 +366,11 @@ func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1al
 	setCondition(piworker, "Reconciling", requeue != nil)
 
 	piworker.Status.ObservedGeneration = piworker.Generation
-	return r.Status().Update(ctx, piworker)
+	statusErr := r.Status().Update(ctx, piworker)
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		return errors.Join(statusErr, getErr)
+	}
+	return statusErr
 }
 
 // SetupWithManager sets up the controller with the Manager, watching owned child resources.

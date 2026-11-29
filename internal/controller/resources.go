@@ -22,7 +22,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -38,10 +37,8 @@ type Config struct {
 	// type kubernetes.io/dockerconfigjson the worker pod uses to pull WorkerImage. Lets
 	// the controller deploy a private registry image without reading the Secret data.
 	WorkerImagePullSecret string
-	// IngressDomain is the wildcard base domain, e.g. "agents.example.com".
+	// IngressDomain and TLSSecretName are retained for compatibility and ignored.
 	IngressDomain string
-	// TLSSecretName, when non-empty, is the default TLS secret used for the Ingress when the
-	// CR does not specify one.
 	TLSSecretName string
 	// NFSServer, when set together with NFSShare, backs each worker Pod's /workspace with an
 	// NFS volume mounted at <NFSShare>/<PiWorker.name>. Lets the operator mount pre-existing
@@ -129,8 +126,8 @@ func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n
 					"--token-path=/secrets/client/" + bearerTokenKey,
 					"--workspace-dir=/workspace",
 					"--home-dir=/home/pi",
-					// Persist the Pi agent session state inside the mounted workspace so it
-					// survives pod restarts and is shared with the workspace's file tree.
+					// Keep the writable Pi agent configuration inside the mounted workspace.
+					// The bridge separately starts Pi with --no-session.
 					"--agent-dir=/workspace/.pi/agent",
 				},
 				// Share configuration with Pi launched manually via kubectl exec. The API
@@ -210,59 +207,12 @@ func (r *PiWorkerReconciler) desiredService(piworker *ubiv1alpha1.PiWorker, n na
 	}
 }
 
-// desiredIngress builds the public Ingress exposing the bridge WebSocket endpoint.
-func (r *PiWorkerReconciler) desiredIngress(piworker *ubiv1alpha1.PiWorker, n names, host string) *networkingv1.Ingress {
-	pathType := networkingv1.PathTypePrefix
-	tlsSecret := piworker.Spec.Ingress.TLSSecretName
-	if tlsSecret == "" {
-		tlsSecret = r.Config.TLSSecretName
-	}
-	ing := &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      n.ingress,
-			Namespace: piworker.Namespace,
-			Labels:    labels(piworker),
-		},
-		Spec: networkingv1.IngressSpec{
-			Rules: []networkingv1.IngressRule{{
-				Host: host,
-				IngressRuleValue: networkingv1.IngressRuleValue{
-					HTTP: &networkingv1.HTTPIngressRuleValue{
-						Paths: []networkingv1.HTTPIngressPath{{
-							Path:     rpcPath,
-							PathType: &pathType,
-							Backend: networkingv1.IngressBackend{
-								Service: &networkingv1.IngressServiceBackend{
-									Name: n.service,
-									Port: networkingv1.ServiceBackendPort{
-										Name: bridgePortName,
-									},
-								},
-							},
-						}},
-					},
-				},
-			}},
-		},
-	}
-	if tlsSecret != "" {
-		ing.Spec.TLS = []networkingv1.IngressTLS{{
-			Hosts:      []string{host},
-			SecretName: tlsSecret,
-		}}
-	}
-	if piworker.Spec.Ingress.ClassName != nil && *piworker.Spec.Ingress.ClassName != "" {
-		ing.Spec.IngressClassName = piworker.Spec.Ingress.ClassName
-	}
-	return ing
-}
-
 func workerVolumes(piworker *ubiv1alpha1.PiWorker, n names, cfg Config) ([]corev1.Volume, []corev1.VolumeMount) {
 	workspaceVol, workspaceSubPath := workspaceVolume(piworker, cfg)
 	volumes := []corev1.Volume{
 		workspaceVol,
 		{Name: "pi-home", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr(resource.MustParse("2Gi"))}}},
 		litellmSecretVolume(n),
 		clientSecretVolume(piworker),
 	}

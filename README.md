@@ -1,7 +1,7 @@
 # piworker
 
 The **PiWorker** operator runs the [Pi coding agent](https://pi.dev) in headless RPC mode and
-exposes it behind an authenticated WebSocket endpoint reachable from outside the cluster.
+exposes an authenticated WebSocket endpoint through an internal Kubernetes Service.
 
 ## Architecture
 
@@ -16,7 +16,7 @@ flowchart TB
             bridge["Bridge (Go)"]
             pi["Pi coding agent"]
             litellm["LiteLLM proxy"]
-            ingress["Ingress (nginx)"]
+            service["ClusterIP Service"]
         end
         webc["webcontainer (Next.js)"]
 
@@ -24,11 +24,9 @@ flowchart TB
         ctrl -- "reconciles" --> workload
         workload --> bridge --> pi
         pi -- "model traffic" --> litellm --> llm["upstream LLMs"]
-        workload -- "exposed via" --> ingress
+        client["In-cluster client"] -- "bearer token" --> service --> bridge
     end
-
-    ingress --> client["Client (browser / CLI)"]
-    workload -. "workspace + session state" .-> nfsserver["NFS server<br/>/srv/nfs/shared/&lt;PiWorker.name&gt;"]
+    workload -. "workspace + agent configuration" .-> nfsserver["NFS server<br/>/srv/nfs/shared/&lt;PiWorker.name&gt;"]
     webc -. "scaffolds workspace dir" .-> nfsserver
 ```
 
@@ -45,9 +43,8 @@ flowchart TB
 - **Node.js 22 + `@earendil-works/pi-coding-agent`** — the real Pi coding agent baked
   into the worker image, plus a baked-in LiteLLM provider extension.
 - **LiteLLM** — OpenAI-compatible proxy the agent routes model traffic through.
-- **Nginx Ingress** — per-instance public WebSocket endpoints with a wildcard TLS cert.
 - **NFS (v3)** — operator-managed per-workspace mount (`<share>/<PiWorker.name>`) so the
-  agent workspace and session state persist alongside the webcontainer frontend.
+  agent workspace and configuration persist alongside the webcontainer frontend.
 - **envtest** — in-cluster controller behavior tests (`make test`).
 
 ## Description
@@ -60,9 +57,10 @@ workload that runs:
    WebSocket endpoint at `/v1/rpc`.
 
 The agent routes model traffic through a **LiteLLM** OpenAI-compatible proxy. The bridge
-exposes the agent over HTTP so it can be reached through a per-instance Kubernetes
-`Ingress`. The operator generates a unique random hostname per `PiWorker`
-(`pw-<random>.<ingress-domain>`) and stores it in `.status.host`/`.status.endpoint`.
+exposes the agent via an internal ClusterIP Service. The operator publishes
+`ws://<service>.<namespace>.svc:8080/v1/rpc` in `.status.endpoint`; it does not create
+an Ingress or provide a public endpoint. This `ws://` connection is plaintext, including
+the bearer token; use trusted networking and appropriate transport encryption.
 
 Pi's RPC protocol is bidirectional JSONL, not JSON-RPC; the bridge is a transparent transport
 and does not reinterpret Pi commands or events. One WebSocket text frame is one Pi command
@@ -74,33 +72,31 @@ JSON object; one Pi stdout JSONL record becomes one outbound text frame. See the
 - `Dockerfile` builds the **controller manager** (distroless, reconciles resources).
 - `Dockerfile.worker` builds the **worker image** (the bridge binary + the pinned
   `@earendil-works/pi-coding-agent` + Node + tools + a baked-in LiteLLM provider
-  extension). The controller deploys this image for every `PiWorker`; it is
-  operator-controlled, not user-selectable per CR.
+  extension). The controller uses the operator-configured image by default; trusted
+  PiWorker authors can override it with `spec.workerImage`.
 
 ### Prerequisites
 
 - Go 1.26+
 - Docker (or Podman)
-- A Kubernetes cluster with an **Ingress controller** installed.
-- A **wildcard DNS** record (e.g. `*.agents.example.com`) routing to the ingress
-  controller, and a **TLS certificate/Secret** covering that wildcard.
+- A Kubernetes cluster.
 - A reachable **LiteLLM** proxy exposing the OpenAI-compatible `/v1` API.
-- Nginx Ingress is enabled.
+
 ### Configuration
 
-The manager requires two flags (set as env in `config/manager/manager.yaml`):
+The manager requires `--worker-image` (set via `WORKER_IMAGE` in
+`config/manager/manager.yaml`):
 
 - `--worker-image` — the worker image built from `Dockerfile.worker`.
-- `--ingress-domain` — the wildcard base domain used to generate per-`PiWorker` hosts.
 - `--worker-image-pull-secret` (optional) — name of a same-namespace
   `kubernetes.io/dockerconfigjson` Secret the worker Pod uses to pull the worker image.
-- `--ingress-tls-secret` (optional) — default TLS Secret when a CR omits
-  `spec.ingress.tlsSecretName`.
+- `--ingress-domain` and `--ingress-tls-secret` are accepted only as deprecated no-ops
+  for compatibility with existing manager deployments.
 - `--nfs-server` / `--nfs-share` (optional) — when both are set, each worker Pod mounts
   `<nfs-share>/<PiWorker.name>` at `/workspace` over NFS (v3) instead of an ephemeral
   emptyDir. This aligns the agent workspace with the directory an upstream frontend
-  (e.g. webcontainer) scaffolds under the same share. The agent session state is kept
-  at `/workspace/.pi/agent` so it persists with the workspace across pod restarts.
+  (e.g. webcontainer) scaffolds under the same share. The writable Pi agent configuration is
+  kept at `/workspace/.pi/agent`; the bridge launches Pi with `--no-session`.
 
 
 ### Building the two images
@@ -117,14 +113,31 @@ make docker-build-worker docker-push-worker WORKER_IMG=<registry>/piworker-worke
 On an arm64 host building for an amd64 cluster, set `PLATFORM=linux/amd64` for both image
 builds and also set `BRIDGE_GOARCH=amd64` for the worker build.
 
+Use new, distinct image tags when releasing these changes. Before deploying the new controller,
+update `WORKER_IMAGE` in `config/manager/manager.yaml` to the new worker tag; the existing
+`v0.1.2` value does not contain the constitution. Update any existing PiWorker's explicit
+`spec.workerImage` override as well, since it takes precedence over the manager default. Then
+install the updated CRD and deploy the controller using the new controller tag:
+
+```sh
+make install
+make deploy IMG=<registry>/piworker-controller:<new-tag>
+```
+
+The manager manifest uses the `controller:latest` Kustomize placeholder so `make deploy IMG=...`
+can substitute the chosen image. Existing Pods use `IfNotPresent`, so reusing a mutable tag may
+leave an old image running.
+
 ### Verifying the worker runtime
 
-The worker pins Pi and its LiteLLM extension dependencies to **1.4.0**, on Node.js 22
-(Pi requires >=22.19.0). It includes `bash`, `git`, `ripgrep`, `fd-find` (Debian's
+The worker installs Pi **1.6.1** on Node.js 22 (Pi requires >=22.19.0); the LiteLLM
+extension dependencies currently pin Pi **1.4.0**. It includes `bash`, `git`, `ripgrep`, `fd-find` (Debian's
 `fdfind`, recognized by Pi), and CA certificates so search tools need no runtime download.
 Project-specific tools such as Python, compilers, or browsers are not required for RPC startup.
 
-Build and test the real Pi subprocess without network access or real model credentials:
+The existing smoke script requires those versions to match, so its version check currently
+fails until the image and extension dependency pins are aligned. Once aligned, build and test
+the real Pi subprocess without network access or real model credentials:
 
 ```sh
 make docker-build-worker WORKER_IMG=piworker-worker:pi-1.4.0-rpc-test
@@ -179,8 +192,6 @@ If the worker image lives in a private registry, create a pull Secret of type
 `kubernetes.io/dockerconfigjson` in the namespace where the `PiWorker` will live:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/cloud/deploy.yaml
-
 kubectl create namespace agents
 
 kubectl create secret docker-registry pull-secret -n agents \
@@ -202,30 +213,49 @@ spec:
   litellm:
     baseURL: http://litellm-proxy.default.svc:4000/v1
     apiKey: sk-litellm-REPLACE-ME      # inline; projected into the Pod via an owned Secret
-  auth:
-    allowedOrigins: ["https://console.example.com"]
-  ingress:
-    className: nginx
-#    tlsSecretName: wildcard-agents-tls
+  auth: {}
 ```
 
 The worker image and pull Secret default to the manager flags above; override them per CR with
 `spec.workerImage` / `spec.workerImagePullSecret`.
 
-Read the generated endpoint and the auto-generated bearer token:
+Read the generated endpoint, Service name, and auto-generated bearer token:
 
 ```sh
 kubectl get piworker my-agent -n agents -o jsonpath='{.status.endpoint}'
-# wss://pw-<token>.agents.example.com/v1/rpc
+# ws://<service>.agents.svc:8080/v1/rpc
 
-TOKEN=$(kubectl get secret -n agents \
-  $(kubectl get piworker my-agent -n agents -o jsonpath='{.status.bearerTokenSecretRef.name}') \
-  -o jsonpath='{.data.token}' | base64 -d)
+SERVICE=$(kubectl get piworker my-agent -n agents -o jsonpath='{.status.serviceName}')
+TOKEN_SECRET=$(kubectl get piworker my-agent -n agents -o jsonpath='{.status.bearerTokenSecretRef.name}')
+TOKEN=$(kubectl get secret "$TOKEN_SECRET" -n agents -o jsonpath='{.data.token}' | base64 -d)
 ```
 
-Connect with a WebSocket client that sends `Authorization: Bearer <token>`; each direction is
-native Pi JSONL (one command/event per message). For example, send
-`{"id":"req-1","type":"get_state"}` and read the JSONL response.
+From a client with access to cluster Service DNS and networking, connect to `.status.endpoint`
+with a WebSocket client that sends `Authorization: Bearer <token>`. For local development,
+authorized `kubectl` users can instead forward the Service in a separate terminal:
+
+```sh
+kubectl port-forward -n agents "service/$SERVICE" 8080:8080
+# Connect to ws://127.0.0.1:8080/v1/rpc with Authorization: Bearer <token>.
+```
+
+Each direction carries native Pi JSONL (one command/event per message). For example, send
+`{"id":"req-1","type":"get_state"}` and read the response. Direct RPC `bash` remains supported.
+The ClusterIP endpoint is not directly reachable by clients outside the cluster. External access
+requires an independently managed, secured proxy or tunnel. The operator does not configure one.
+The Service uses plaintext `ws://`, so the token and RPC data are unencrypted on that hop; protect
+it with trusted networking and transport encryption as appropriate, including between any proxy
+and the Service. A port-forward is for authorized local access, not a public TLS endpoint.
+
+### Migrating from operator-managed Ingress
+
+During reconciliation the operator checks the deterministic legacy Ingress name and the name
+previously recorded in `.status.ingressName`, deleting either if controlled by the PiWorker.
+Other Ingresses are not deleted automatically. Existing operator-managed public URLs stop working;
+switch clients to the internal Service or arrange your own secured access before upgrading.
+`spec.ingress` is retained but ignored, and `.status.host` and `.status.ingressName` are legacy
+fields that are cleared after cleanup. The existing bearer-token Secret is retained; read its
+reference from status rather than assuming a name.
 
 ### Security boundary
 
@@ -234,11 +264,20 @@ instance as a remote-code-execution sandbox:
 
 - The workload runs non-root, read-only root fs, dropped capabilities, RuntimeDefault seccomp,
   and no Kubernetes service-account token.
-- The bridge requires a constant-time bearer token before upgrade and enforces browser
-  Origin allow-listing; CLI clients without an Origin are allowed.
+- The bridge checks a bearer token before WebSocket upgrade. A `?token=` query parameter is
+  also accepted and takes precedence over the header; prefer the header because URLs can be
+  logged. A token holder can send RPC `bash` commands, so protect the token as a code-execution
+  credential. Although the bridge has Origin checks, the operator does not pass
+  `spec.auth.allowedOrigins` to it: configurable browser Origin restrictions are currently
+  unsupported. With its default configuration the bridge rejects requests carrying an Origin
+  header; non-browser clients without one are allowed. Do not rely on the CR field to protect
+  a separately exposed route.
 - One active session per pod (a Pi session is stateful and owns one subprocess).
-- Project ingress-controller idle/timeout and HTTP-to-HTTPS redirect are installation-level
-  concerns; configure them on the controller, not per CR.
+- The 2Gi `/tmp` emptyDir size limit is subject to kubelet eviction and filesystem accounting;
+  it is not a guaranteed hard per-write quota. Node disk pressure may cause earlier eviction.
+- The bridge appends a constitution to the Pi system prompt. Its 100 MiB per-file and ten
+  repeated-operation limits are prompt instructions, not enforced security or resource quotas;
+  the agent can disobey them. They do not restrict direct RPC `bash` commands.
 - Restrict worker egress to DNS and the LiteLLM endpoint via a NetworkPolicy in production.
 
 ### Workspace persistence
@@ -248,9 +287,10 @@ The agent workspace is one of three, chosen in this order:
 1. **NFS** (operator-wide, recommended with an upstream frontend) — when the manager runs
    with `--nfs-server`/`--nfs-share`, every worker Pod mounts
    `<nfs-share>/<PiWorker.name>` at `/workspace` over NFS. The directory must already exist
-   under the share (typically scaffolded by a frontend like webcontainer). Pi session state
-   is written to `/workspace/.pi/agent` so it persists with the workspace. The Deployment
-   uses a `Recreate` rollout strategy so two pods never write the same NFS directory at once.
+   under the share (typically scaffolded by a frontend like webcontainer). The Pi agent
+   configuration is stored in `/workspace/.pi/agent`; the bridge uses `--no-session` rather
+   than persisting Pi sessions. The Deployment uses a `Recreate` rollout strategy so two pods
+   never write the same NFS directory at once.
 2. **PVC** — set `spec.workspace.persistentVolumeClaimName` to an existing same-namespace
    PVC for durable work without operator-level NFS (also `Recreate` rollout).
 3. **emptyDir** (default) — ephemeral, erased on pod recreation (`RollingUpdate` rollout).

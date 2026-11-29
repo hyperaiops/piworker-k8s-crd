@@ -299,10 +299,10 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 // The token file is re-read on every connection so Secret rotation takes effect for new
 // sessions without a rollout.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
-	// Prefer the Authorization header; fall back to a ?token= query parameter so
-	// browser WebSocket clients — which cannot set arbitrary headers — can
-	// authenticate. The query form is only acceptable because the bridge binds
-	// 127.0.0.1 and the token is per-instance (short-lived, single workspace).
+	// Browser WebSocket clients cannot set arbitrary headers, so a ?token= query
+	// parameter is also accepted and takes precedence when present. The bridge may
+	// listen beyond loopback; clients that can set a header should avoid query tokens,
+	// which can be exposed in URLs and logs.
 	presented := strings.TrimSpace(r.URL.Query().Get("token"))
 	if presented == "" {
 		header := r.Header.Get("Authorization")
@@ -325,6 +325,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	expected = []byte(strings.TrimSpace(string(expected)))
+	if len(expected) == 0 {
+		s.log.Error("client token file is empty", "path", s.cfg.TokenPath)
+		http.Error(w, "authorization unavailable", http.StatusServiceUnavailable)
+		return false
+	}
 	if subtle.ConstantTimeCompare([]byte(presented), expected) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false

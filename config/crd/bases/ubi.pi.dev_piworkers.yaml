@@ -17,9 +17,6 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.host
-      name: Host
-      type: string
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
@@ -53,31 +50,30 @@ spec:
             description: spec defines the desired state of PiWorker
             properties:
               auth:
-                description: auth configures client authentication to the public agent
-                  endpoint.
+                description: auth configures client authentication to the internal
+                  agent endpoint.
                 properties:
                   allowedOrigins:
                     description: |-
-                      allowedOrigins restricts browser WebSocket connections to these Origin values.
-                      Non-browser CLI clients without an Origin header are always allowed. When empty,
-                      browser connections are rejected.
+                      allowedOrigins is currently not passed to the worker by the operator and cannot be
+                      used to configure browser Origin restrictions. The bridge's default rejects browser
+                      connections with an Origin header; non-browser clients without Origin are allowed.
                     items:
                       type: string
                     maxItems: 32
                     type: array
                 type: object
               ingress:
-                description: ingress configures the public exposure of the agent.
+                description: ingress is deprecated and ignored. Retained for compatibility
+                  with older resources.
                 properties:
                   className:
-                    description: className is the IngressClass name to use. When omitted
-                      the cluster default applies.
+                    description: className is a deprecated, ignored IngressClass name.
                     maxLength: 253
                     type: string
                   tlsSecretName:
-                    description: |-
-                      tlsSecretName is the name of a same-namespace TLS Secret covering the wildcard domain.
-                      Required when the manager requires TLS for the public endpoint.
+                    description: tlsSecretName is a deprecated, ignored TLS Secret
+                      name.
                     maxLength: 253
                     type: string
                 type: object
@@ -220,7 +216,7 @@ spec:
                 description: |-
                   bearerTokenSecretRef is the controller-owned Secret/key holding the auto-generated
                   client bearer token. Clients present it as `Authorization: Bearer <token>` to the
-                  public endpoint. Retrieve it with:
+                  internal endpoint. Retrieve it with:
                     kubectl get secret <name> -n <ns> -o jsonpath='{.data.<key>}' | base64 -d
                 properties:
                   key:
@@ -299,14 +295,17 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               endpoint:
-                description: endpoint is the full public WebSocket URL clients connect
-                  to.
+                description: |-
+                  endpoint is the internal WebSocket URL: ws://<service>.<namespace>.svc:8080/v1/rpc.
+                  It uses plaintext; the bearer token and traffic are not encrypted on this connection.
                 type: string
               host:
-                description: host is the generated public hostname, e.g. pw-<token>.<domain>.
+                description: host is a deprecated legacy public hostname. It is no
+                  longer populated.
                 type: string
               ingressName:
-                description: ingressName is the name of the managed Ingress.
+                description: ingressName is a deprecated legacy Ingress name. It is
+                  no longer populated.
                 type: string
               observedGeneration:
                 description: observedGeneration is the generation most recently reconciled.
