@@ -21,18 +21,22 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	ubiv1alpha1 "github.com/yfxue/pi-agent-operator/api/v1alpha1"
 )
@@ -41,8 +45,9 @@ import (
 // exposed through an authenticated WebSocket endpoint on a per-instance Service.
 type PiWorkerReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Config Config
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Config    Config
 }
 
 // +kubebuilder:rbac:groups=ubi.pi.dev,resources=piworkers,verbs=get;list;watch;create;update;patch;delete
@@ -52,6 +57,9 @@ type PiWorkerReconciler struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile removes legacy owned Ingresses, reconciles the Deployment and Service,
@@ -64,6 +72,20 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
+		return ctrl.Result{}, err
+	}
+
+	if piworker.DeletionTimestamp != nil {
+		done, err := r.reconcileWorkspaceDeletion(ctx, piworker)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !done {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		return ctrl.Result{}, nil
+	}
+	if _, err := r.ensureWorkspaceFinalizer(ctx, piworker); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -85,8 +107,7 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	piworker.Status.ServiceName = n.service
 	piworker.Status.Endpoint = fmt.Sprintf("ws://%s.%s.svc:%d%s", n.service, piworker.Namespace, bridgePort, rpcPath)
 
-	// The CRD requires a nonempty bearerTokenSecretRef on status writes. Creating the
-	// token first normally populates it before the first status update.
+	// Create the bearer token before building the workload's Secret volumes.
 	secretErr := r.reconcileTokenSecret(ctx, piworker, n)
 	if secretErr == nil {
 		secretErr = r.reconcileLiteLLMSecret(ctx, piworker, n)
@@ -94,13 +115,54 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	requeue = errors.Join(requeue, secretErr)
 
 	var deploymentChanged bool
+	workspaceReady := false
+	var workspaceErr error
+	var waitingForConsumers bool
 	if secretErr == nil {
-		// Attempt both resources even if one fails, but never declare Ready on an error.
-		var deploymentErr error
-		deploymentChanged, deploymentErr = r.reconcileDeployment(ctx, piworker, n)
-		requeue = errors.Join(requeue, deploymentErr)
+		previousName, previousUID := piworker.Status.WorkspacePVCName, piworker.Status.WorkspacePVCUID
+		var pvc *corev1.PersistentVolumeClaim
+		pvc, workspaceReady, workspaceErr = r.reconcileWorkspacePVC(ctx, piworker)
+		if piworker.Status.WorkspacePVCName != previousName || piworker.Status.WorkspacePVCUID != previousUID {
+			// Do not start a workload until its PVC identity is durably recorded.
+			if err := r.Status().Update(ctx, piworker); err != nil {
+				workspaceErr = errors.Join(workspaceErr, fmt.Errorf("record workspace PVC identity: %w", err))
+			}
+		}
+		if workspaceErr == nil {
+			var clear bool
+			clear, workspaceErr = r.workspaceConsumersClear(ctx, piworker, pvc.Name)
+			if workspaceErr == nil && !clear {
+				waitingForConsumers = true
+				workspaceErr = &workspaceError{Reason: "WorkspaceInUse", Message: "Waiting for another workspace consumer to exit"}
+			}
+		}
+		if workspaceErr == nil {
+			var deploymentErr error
+			deploymentChanged, deploymentErr = r.reconcileDeployment(ctx, piworker, n)
+			requeue = errors.Join(requeue, deploymentErr)
+		} else {
+			var problem *workspaceError
+			if errors.As(workspaceErr, &problem) && (problem.Reason == "WorkspaceLost" || problem.Reason == "WorkspaceReplaced") {
+				workspaceErr = errors.Join(workspaceErr, r.stopUnsafeWorkspace(ctx, piworker, n))
+			}
+		}
+		requeue = errors.Join(requeue, workspaceErr)
 		requeue = errors.Join(requeue, r.reconcileService(ctx, piworker, n))
 	}
+
+	reason, message := "WorkspacePending", "Waiting for the workspace PVC to bind or finish expanding"
+	if workspaceReady && workspaceErr == nil {
+		reason, message = "WorkspaceReady", "Workspace PVC is ready"
+	} else if workspaceErr != nil {
+		reason, message = "WorkspaceError", workspaceErr.Error()
+		var problem *workspaceError
+		if errors.As(workspaceErr, &problem) {
+			reason = problem.Reason
+		}
+	} else if secretErr != nil {
+		reason, message = "CredentialsPending", "Waiting for the worker credentials"
+	}
+	setDetailedCondition(piworker, "WorkspaceReady", workspaceReady && workspaceErr == nil && secretErr == nil, reason, message)
 
 	// Compute and persist status conditions.
 	if err := r.updateStatus(ctx, piworker, requeue, deploymentChanged); err != nil {
@@ -112,9 +174,35 @@ func (r *PiWorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if requeue != nil {
 		logger.V(1).Info("reconcile completed with requeue", "err", requeue)
+		if waitingForConsumers {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 		return ctrl.Result{Requeue: true}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// stopUnsafeWorkspace prevents a subsequent Pod from silently mounting a replacement PVC.
+func (r *PiWorkerReconciler) stopUnsafeWorkspace(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) error {
+	dep := &appsv1.Deployment{}
+	if err := r.workspaceReader().Get(ctx, client.ObjectKey{Namespace: piworker.Namespace, Name: n.deployment}, dep); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !workspaceOwnedDeployment(dep, piworker) {
+		return fmt.Errorf("refusing to scale a Deployment not controlled by this PiWorker")
+	}
+	if !workspaceReferencesClaim(dep.Spec.Template.Spec.Volumes, workspaceClaimName(piworker)) {
+		return nil
+	}
+	if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
+		return nil
+	}
+	base := dep.DeepCopy()
+	dep.Spec.Replicas = ptr(int32(0))
+	return r.Patch(ctx, dep, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *PiWorkerReconciler) reconcileDeployment(ctx context.Context, piworker *ubiv1alpha1.PiWorker, n names) (bool, error) {
@@ -244,7 +332,11 @@ func (r *PiWorkerReconciler) createOrUpdate(ctx context.Context, desired client.
 // createOrUpdateWithResult also reports a successful creation or patch so status cannot
 // treat a stale cached Deployment as proof that the latest rollout is ready.
 func (r *PiWorkerReconciler) createOrUpdateWithResult(ctx context.Context, desired client.Object, existing client.Object) (bool, error) {
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	reader := client.Reader(r.Client)
+	if _, ok := desired.(*appsv1.Deployment); ok {
+		reader = r.workspaceReader()
+	}
+	err := reader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
 		if err := r.Create(ctx, desired); err != nil {
 			return false, err
@@ -253,6 +345,12 @@ func (r *PiWorkerReconciler) createOrUpdateWithResult(ctx context.Context, desir
 	}
 	if err != nil {
 		return false, err
+	}
+	if before, ok := existing.(*appsv1.Deployment); ok {
+		wantOwner, gotOwner := metav1.GetControllerOf(desired), metav1.GetControllerOf(before)
+		if wantOwner == nil || gotOwner == nil || wantOwner.UID != gotOwner.UID || wantOwner.Name != gotOwner.Name || gotOwner.Kind != "PiWorker" || !piWorkerOwnerGroup(gotOwner.APIVersion) {
+			return false, fmt.Errorf("existing Deployment %s/%s has a different controller", before.Namespace, before.Name)
+		}
 	}
 	// Preserve the runtime object's GVK and metadata uid/resourceVersion; patch the spec.
 	patchBase := existing.DeepCopyObject().(client.Object)
@@ -291,7 +389,11 @@ func (r *PiWorkerReconciler) createOrUpdateWithResult(ctx context.Context, desir
 	}
 	desired.SetLabels(mergedLabels)
 	if !specEqual(existing, desired) {
-		if err := r.Patch(ctx, desired, client.MergeFrom(patchBase)); err != nil {
+		patch := client.MergeFrom(patchBase)
+		if _, ok := desired.(*appsv1.Deployment); ok {
+			patch = client.MergeFromWithOptions(patchBase, client.MergeFromWithOptimisticLock{})
+		}
+		if err := r.Patch(ctx, desired, patch); err != nil {
 			return false, fmt.Errorf("patch %s/%s: %w", desired.GetName(), desired.GetNamespace(), err)
 		}
 		if before, ok := existing.(*appsv1.Deployment); ok {
@@ -356,8 +458,12 @@ func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1al
 			dep.Status.AvailableReplicas >= replicas
 	}
 
+	workspaceReady := true
+	if condition := meta.FindStatusCondition(piworker.Status.Conditions, "WorkspaceReady"); condition != nil {
+		workspaceReady = condition.Status == metav1.ConditionTrue
+	}
 	setCondition(piworker, "Available", available)
-	setCondition(piworker, "Ready", available && rolloutComplete && !deploymentChanged && requeue == nil)
+	setCondition(piworker, "Ready", workspaceReady && available && rolloutComplete && !deploymentChanged && requeue == nil)
 	if requeue != nil {
 		setCondition(piworker, "Degraded", true)
 	} else {
@@ -366,6 +472,13 @@ func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1al
 	setCondition(piworker, "Reconciling", requeue != nil)
 
 	piworker.Status.ObservedGeneration = piworker.Generation
+	current := &ubiv1alpha1.PiWorker{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(piworker), current); err == nil && reflect.DeepEqual(current.Status, piworker.Status) {
+		if getErr != nil && !apierrors.IsNotFound(getErr) {
+			return getErr
+		}
+		return nil
+	}
 	statusErr := r.Status().Update(ctx, piworker)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return errors.Join(statusErr, getErr)
@@ -373,14 +486,45 @@ func (r *PiWorkerReconciler) updateStatus(ctx context.Context, piworker *ubiv1al
 	return statusErr
 }
 
+func (r *PiWorkerReconciler) workspaceReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+const workspacePVCIndex = "workspace.claimName"
+
+func workspacePVCIndexValues(obj client.Object) []string {
+	return []string{workspaceClaimName(obj.(*ubiv1alpha1.PiWorker))}
+}
+
+// mapWorkspacePVC maps retained PVC events without an owner reference.
+func (r *PiWorkerReconciler) mapWorkspacePVC(ctx context.Context, obj client.Object) []reconcile.Request {
+	workers := &ubiv1alpha1.PiWorkerList{}
+	if err := r.List(ctx, workers, client.InNamespace(obj.GetNamespace()), client.MatchingFields{workspacePVCIndex: obj.GetName()}); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to find PiWorkers for workspace PVC", "pvc", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(workers.Items))
+	for i := range workers.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&workers.Items[i])})
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager, watching owned child resources.
 func (r *PiWorkerReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &ubiv1alpha1.PiWorker{}, workspacePVCIndex, workspacePVCIndexValues); err != nil {
+		return fmt.Errorf("index workspace PVC names: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&ubiv1alpha1.PiWorker{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.Ingress{}).
 		Owns(&corev1.Secret{}).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkspacePVC)).
 		Named("piworker").
 		Complete(r)
 }

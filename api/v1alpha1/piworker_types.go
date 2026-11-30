@@ -29,16 +29,16 @@ import (
 // the Secret value; kubelet projects it into the worker Pod.
 type SecretKeySelector struct {
 	// name of the Secret holding the credential.
-	// +kubebuilder:validation:Required
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	Name string `json:"name"`
+	Name string `json:"name,omitempty"`
 
 	// key inside the Secret that holds the credential value.
-	// +kubebuilder:validation:Required
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	Key string `json:"key"`
+	Key string `json:"key,omitempty"`
 }
 
 // LiteLLMSpec configures the OpenAI-compatible LiteLLM proxy the Pi agent routes model
@@ -88,24 +88,15 @@ type IngressSpec struct {
 	TLSSecretName string `json:"tlsSecretName,omitempty"`
 }
 
-// WorkspaceSpec describes the agent's working directory. Defaults to an ephemeral emptyDir
-// that is erased when the Pod is recreated.
+// WorkspaceSpec describes the agent's working directory. By default, the controller uses
+// an automatically provisioned Longhorn PVC for durable storage.
 type WorkspaceSpec struct {
-	// persistentVolumeClaimName, when set, mounts an existing same-namespace PVC at
-	// /workspace for durable work. When omitted an emptyDir is used.
+	// storage is the requested capacity for the automatically provisioned Longhorn PVC.
+	// It must be a positive Kubernetes quantity. When omitted, only newly created PVCs
+	// default to 1Gi; an existing PVC is not reset to that size. Subsequent changes only
+	// support expansion, not shrinking.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	PersistentVolumeClaimName string `json:"persistentVolumeClaimName,omitempty"`
-
-	// subPath, when set, mounts only this subdirectory within the PVC at /workspace
-	// instead of the PVC root. The subdirectory must already exist on the backing volume;
-	// subPath does not auto-create it. Use this to share one PVC across PiWorkers, each
-	// pinned to a different subdirectory. Has no effect when persistentVolumeClaimName is
-	// unset (emptyDir workspace) or with operator-wide NFS (which bakes the per-PiWorker
-	// subdirectory into the volume path directly).
-	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	SubPath string `json:"subPath,omitempty"`
+	Storage string `json:"storage,omitempty"`
 }
 
 // PiWorkerSpec defines the desired state of PiWorker
@@ -180,6 +171,17 @@ type PiWorkerStatus struct {
 	// ingressName is a deprecated legacy Ingress name. It is no longer populated.
 	// +optional
 	IngressName string `json:"ingressName,omitempty"`
+
+	// workspacePVCName records the name of the automatically provisioned workspace PVC.
+	// Together with workspacePVCUID, it lets the controller identify that PVC across
+	// reconciliations.
+	// +optional
+	WorkspacePVCName string `json:"workspacePVCName,omitempty"`
+
+	// workspacePVCUID records the UID of the automatically provisioned workspace PVC,
+	// distinguishing it from a different PVC with the same name.
+	// +optional
+	WorkspacePVCUID string `json:"workspacePVCUID,omitempty"`
 
 	// bearerTokenSecretRef is the controller-owned Secret/key holding the auto-generated
 	// client bearer token. Clients present it as `Authorization: Bearer <token>` to the

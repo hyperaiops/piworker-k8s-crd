@@ -216,20 +216,11 @@ func TestDesiredDeploymentPiEnvironment(t *testing.T) {
 }
 
 func TestDesiredDeploymentTmpSizeLimit(t *testing.T) {
-	cases := []struct {
-		name string
-		pvc  string
-		cfg  Config
-	}{
-		{name: "emptyDir"},
-		{name: "pvc", pvc: "workspace-pvc"},
-		{name: "nfs", cfg: Config{NFSServer: "nfs.example.com", NFSShare: "/share"}},
-	}
+	cases := []struct{ name string }{{name: "automatic PVC"}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pw := newTestPiWorker("agent", "uid-1")
-			pw.Spec.Workspace.PersistentVolumeClaimName = tc.pvc
-			r := &PiWorkerReconciler{Scheme: runtime.NewScheme(), Config: tc.cfg}
+			r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
 			dep := r.desiredDeployment(pw, resourceNames(pw))
 			want := resource.MustParse("2Gi")
 			foundTmp, foundHome, foundMount := false, false, false
@@ -244,10 +235,6 @@ func TestDesiredDeploymentTmpSizeLimit(t *testing.T) {
 					foundHome = true
 					if volume.EmptyDir == nil || volume.EmptyDir.SizeLimit != nil {
 						t.Fatalf("home emptyDir should have no size limit, got %+v", volume.VolumeSource)
-					}
-				case "workspace":
-					if volume.EmptyDir != nil && volume.EmptyDir.SizeLimit != nil {
-						t.Fatal("workspace emptyDir should have no size limit")
 					}
 				}
 			}
@@ -282,22 +269,41 @@ func TestDesiredDeploymentTmpSizeLimit(t *testing.T) {
 	}
 }
 
-func TestDesiredDeploymentPVCUsesRecreate(t *testing.T) {
-	pw := newTestPiWorker("agent", "uid-1")
-	pw.Spec.Workspace.PersistentVolumeClaimName = "my-pvc"
-	r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
-	dep := r.desiredDeployment(pw, resourceNames(pw))
-	if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
-		t.Fatalf("expected Recreate strategy with a PVC")
-	}
-}
-
-func TestDesiredDeploymentEmptyDirUsesRollingUpdate(t *testing.T) {
-	pw := newTestPiWorker("agent", "uid-1")
-	r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
-	dep := r.desiredDeployment(pw, resourceNames(pw))
-	if dep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
-		t.Fatalf("expected RollingUpdate strategy with emptyDir")
+func TestDesiredDeploymentWorkspacePVC(t *testing.T) {
+	for _, tc := range []struct{ name string }{{name: "automatic"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := newTestPiWorker("agent", "uid-1")
+			r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
+			dep := r.desiredDeployment(pw, resourceNames(pw))
+			if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || dep.Spec.Strategy.RollingUpdate != nil {
+				t.Fatalf("expected Recreate strategy, got %+v", dep.Spec.Strategy)
+			}
+			sc := dep.Spec.Template.Spec.SecurityContext
+			if sc.FSGroup == nil || *sc.FSGroup != 10001 || sc.FSGroupChangePolicy == nil || *sc.FSGroupChangePolicy != corev1.FSGroupChangeOnRootMismatch {
+				t.Fatalf("unexpected fsGroup settings: %+v", sc)
+			}
+			wantClaim := workspaceClaimName(pw)
+			var volume *corev1.Volume
+			for i := range dep.Spec.Template.Spec.Volumes {
+				v := &dep.Spec.Template.Spec.Volumes[i]
+				if v.Name == "workspace" {
+					volume = v
+				}
+			}
+			if volume == nil || volume.PersistentVolumeClaim == nil || volume.PersistentVolumeClaim.ClaimName != wantClaim || volume.PersistentVolumeClaim.ReadOnly {
+				t.Fatalf("unexpected workspace volume: %+v", volume)
+			}
+			var mount *corev1.VolumeMount
+			for i := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
+				m := &dep.Spec.Template.Spec.Containers[0].VolumeMounts[i]
+				if m.Name == "workspace" {
+					mount = m
+				}
+			}
+			if mount == nil || mount.MountPath != "/workspace" || mount.SubPath != "" || mount.SubPathExpr != "" || mount.ReadOnly {
+				t.Fatalf("unexpected workspace mount: %+v", mount)
+			}
+		})
 	}
 }
 

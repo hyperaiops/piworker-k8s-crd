@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,8 +29,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,12 +51,19 @@ var _ = Describe("PiWorker Controller", func() {
 		)
 
 		ctx := context.Background()
+		var usingExisting bool
 		typeNamespacedName := types.NamespacedName{
 			Name:      resourceName,
 			Namespace: resourceNamespace,
 		}
 
 		BeforeEach(func() {
+			// These tests explicitly remove retained PVCs; never do so against a real cluster.
+			usingExisting = testEnv.UseExistingCluster != nil && *testEnv.UseExistingCluster
+			if testEnv.UseExistingCluster == nil {
+				usingExisting = strings.EqualFold(os.Getenv("USE_EXISTING_CLUSTER"), "true")
+			}
+			Expect(usingExisting).To(BeFalse(), "controller tests require an isolated envtest cluster")
 			By("creating the custom resource for the Kind PiWorker")
 			piworker := &ubiv1alpha1.PiWorker{}
 			err := k8sClient.Get(ctx, typeNamespacedName, piworker)
@@ -77,11 +89,46 @@ var _ = Describe("PiWorker Controller", func() {
 		})
 
 		AfterEach(func() {
+			if usingExisting {
+				return
+			}
 			resource := &ubiv1alpha1.PiWorker{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
+			if errors.IsNotFound(err) {
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			// envtest runs neither garbage collection nor the Deployment controller. Remove
+			// the simulated workload first and reconcile deletion to release protection.
+			n := resourceNames(resource)
+			deleteIfPresent := func(obj client.Object) {
+				obj.SetNamespace(resourceNamespace)
+				err := k8sClient.Delete(ctx, obj)
+				Expect(err == nil || errors.IsNotFound(err)).To(BeTrue(), "%v", err)
+			}
+			deleteIfPresent(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: n.deployment}})
+			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+			r := &PiWorkerReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() bool {
+				return errors.IsNotFound(k8sClient.Get(ctx, typeNamespacedName, &ubiv1alpha1.PiWorker{}))
+			}).Should(BeTrue())
+			deleteIfPresent(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: n.service}})
+			deleteIfPresent(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: n.tokenSecret}})
+			deleteIfPresent(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: n.litellmSecret}})
+			// There are no Pods in these tests and envtest does not run the PVC
+			// protection controller, so clear any API-added protection finalizer.
+			pvcKey := types.NamespacedName{Namespace: resourceNamespace, Name: workspaceClaimName(resource)}
+			pvc := &corev1.PersistentVolumeClaim{}
+			err = k8sClient.Get(ctx, pvcKey, pvc)
 			if err == nil {
-				By("Cleanup the specific resource instance PiWorker")
-				Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+				pvc.Finalizers = nil
+				Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, pvc)).To(Succeed())
+				Eventually(func() bool { return errors.IsNotFound(k8sClient.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{})) }).Should(BeTrue())
+			} else {
+				Expect(errors.IsNotFound(err)).To(BeTrue(), "%v", err)
 			}
 		})
 
@@ -127,7 +174,26 @@ var _ = Describe("PiWorker Controller", func() {
 			Expect(dep.Spec.Template.Spec.Containers).To(HaveLen(1))
 			Expect(dep.Spec.Template.Spec.Containers[0].Image).To(Equal(testWorkerImage))
 			Expect(*dep.Spec.Replicas).To(Equal(int32(1)))
+			Expect(dep.Spec.Strategy.Type).To(Equal(appsv1.RecreateDeploymentStrategyType))
 			Expect(dep.Spec.Template.Spec.AutomountServiceAccountToken).To(Equal(ptr(false)))
+
+			By("verifying the retained automatic PVC and its recorded identity")
+			pvc := &corev1.PersistentVolumeClaim{}
+			pvcKey := types.NamespacedName{Name: workspaceClaimName(piworker), Namespace: resourceNamespace}
+			Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+			Expect(pvc.UID).NotTo(BeEmpty())
+			Expect(piworker.Status.WorkspacePVCName).To(Equal(pvc.Name))
+			Expect(piworker.Status.WorkspacePVCUID).To(Equal(string(pvc.UID)))
+			Expect(pvc.OwnerReferences).To(BeEmpty())
+			Expect(pvc.Spec.StorageClassName).To(Equal(ptr("longhorn")))
+			Expect(pvc.Spec.AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}))
+			storage := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+			Expect(storage.Cmp(resource.MustParse("1Gi"))).To(Equal(0))
+			Expect(dep.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
+				Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}},
+			}))
+			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "WorkspaceReady").Status).To(Equal(metav1.ConditionFalse))
+			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "Ready").Status).To(Equal(metav1.ConditionFalse))
 			sc := dep.Spec.Template.Spec.SecurityContext
 			Expect(*sc.RunAsNonRoot).To(BeTrue())
 			Expect(sc.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
@@ -192,6 +258,29 @@ var _ = Describe("PiWorker Controller", func() {
 			Expect(dep.ResourceVersion).To(Equal(prevDeploymentVersion))
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: resourceNamespace}, svc)).To(Succeed())
 			Expect(svc.ResourceVersion).To(Equal(prevServiceVersion))
+
+			By("simulating Deployment availability while the PVC is still pending")
+			dep.Status.ObservedGeneration = dep.Generation
+			dep.Status.Replicas = 1
+			dep.Status.UpdatedReplicas = 1
+			dep.Status.AvailableReplicas = 1
+			dep.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
+			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "Ready").Status).To(Equal(metav1.ConditionFalse))
+
+			By("simulating PVC binding and capacity because envtest has no CSI provisioner")
+			Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+			pvc.Status.Phase = corev1.ClaimBound
+			pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+			Expect(k8sClient.Status().Update(ctx, pvc)).To(Succeed())
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
+			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "WorkspaceReady").Status).To(Equal(metav1.ConditionTrue))
+			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "Ready").Status).To(Equal(metav1.ConditionTrue))
 		})
 
 		It("should set a container port matching the Service target", func() {

@@ -1,62 +1,3 @@
-# Optional: a STATIC NFS-backed PVC workspace.
-#
-# Unlike the operator-wide NFS path (manager flags --nfs-server/--nfs-share, which mounts
-# <nfs-share>/<PiWorker.name> automatically and needs no PV/PVC), the block below provisions
-# the storage up front as an explicit PersistentVolume + PersistentVolumeClaim and points the
-# PiWorker at it via spec.workspace.persistentVolumeClaimName. Use this when a workspace must
-# live at a fixed NFS path that is NOT named after the PiWorker, or when you want the PVC to
-# outlive / be shared across PiWorkers.
-#
-# The PV is "static" (pre-provisioned by hand, no StorageClass/binding by the controller), so
-# it carries a fixed claimRef and a capacity. The NFS server/export here match the operator's
-# --nfs-server/--nfs-share settings; adjust server:/path to your export. Operator-wide NFS
-# takes precedence over this PVC: disable those flags to use it. The PVC must be in the SAME
-# namespace as the PiWorker (agents)
-# and must be Bound before the worker Pod starts, otherwise the Pod stays Pending. With a PVC
-# workspace the deployment strategy becomes Recreate (durable workspace).
-#
-# Two ways to scope the workspace within the PVC:
-#   - Set PV nfs.path to the exact workspace directory and leave spec.workspace.subPath unset.
-#     The whole PV is mounted at /workspace. Simplest when one PV serves one PiWorker.
-#   - Set PV nfs.path to a parent (e.g. the export root) and set spec.workspace.subPath to a
-#     subdirectory within it (see below). Only that subdirectory is mounted at /workspace.
-#     Use this to share one PVC across PiWorkers, each pinned to a different subPath. The
-#     subPath directory must already exist on the export (subPath does not auto-create it)
-#     and be writable by the bridge user (UID 10001).
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: my-agent-workspace-nfs
-spec:
-  capacity:
-    storage: 10Gi
-  accessModes:
-    - ReadWriteMany
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""            # empty => static, no dynamic provisioning
-  claimRef:                        # bind this PV to the PVC below explicitly (static binding)
-    name: my-agent-workspace
-    namespace: agents
-  nfs:
-    server: 10.0.0.10
-    path: /mnt/nfs  # the workspace directory on the export
-    readOnly: false
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: my-agent-workspace
-  namespace: agents
-spec:
-  accessModes:
-    - ReadWriteMany
-  storageClassName: ""            # must be empty to match the static PV above
-  resources:
-    requests:
-      storage: 10Gi
-  volumeName: my-agent-workspace-nfs  # bind to the static PV explicitly
----
 apiVersion: ubi.pi.dev/v1alpha1
 kind: PiWorker
 metadata:
@@ -68,26 +9,15 @@ metadata:
 spec:
   # LiteLLM model name routable by the proxy.
   model: glm-5.3-flash
-  # Workspace backing for /workspace. Two options:
-  #   1) Operator-wide NFS (default): when the manager is started with --nfs-server/--nfs-share,
-  #      the controller mounts <nfs-share>/<PiWorker.name> at /workspace automatically. The name
-  #      must match an existing subdirectory under the share (e.g. scaffolded by webcontainer).
-  #      Leave workspace unset to use this (or an ephemeral emptyDir when the flags are absent).
-  #   2) Explicit static PVC (below): set workspace.persistentVolumeClaimName to a same-namespace
-  #      PVC you provisioned yourself — e.g. the PersistentVolume + PersistentVolumeClaim at the
-  #      top of this file, which back the workspace with a static NFS export. The PVC must be Bound
-  #      before the worker Pod starts. Use this for a workspace at a fixed NFS path not named
-  #      after the PiWorker, or a PVC shared across PiWorkers.
-  workspace:
-    persistentVolumeClaimName: my-agent-workspace
-    # subPath mounts only this subdirectory within the PVC at /workspace, instead of the
-    # PVC root. The subdirectory must already exist on the backing volume (subPath does not
-    # auto-create it) and be writable by the bridge user (UID 10001). Use this to share one
-    # PVC across PiWorkers, each pinned to a different subdirectory — e.g. one PV whose
-    # nfs.path is the share root, with each PiWorker taking a different subPath under it.
-    # Leave unset to mount the whole PVC at /workspace. Has no effect with operator-wide
-    # NFS or an ephemeral emptyDir.
-    subPath: my-agent
+  # The operator creates a same-namespace Longhorn ReadWriteOnce PVC for /workspace.
+  # It is retained on PiWorker deletion and reused by the same name/namespace.
+  # Before deploying or recreating an old workload, back up data you need and clean up
+  # old workspace resources yourself. Old workspace data is not automatically transferred.
+  # User-provided PVCs and subPath mounts are not supported.
+  # Omit workspace.storage to request 1Gi for a new PVC. Existing PVCs are not reset to 1Gi.
+  # To request a different size (existing claims can only be expanded):
+  # workspace:
+  #   storage: 10Gi
   litellm:
     # OpenAI-compatible LiteLLM endpoint.
     baseURL: https://llm.ubichat.ubisoft.org

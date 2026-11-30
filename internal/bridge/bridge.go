@@ -72,6 +72,15 @@ type Config struct {
 	// ExtensionDir is symlinked into <AgentDir>/extensions/<name>.
 	ExtensionDir string
 
+	// WorkspaceDir is the agent working directory (the Longhorn PVC mount). The file
+	// endpoints (/v1/tree, /v1/files, /v1/file/write, /v1/template) serve it read-mostly
+	// to the web IDE so the IDE needs no volume of its own.
+	WorkspaceDir string
+
+	// MaxFileBytes caps a single file served by /v1/files and accepted by /v1/file/write.
+	// Defaults to 10 MiB when <= 0.
+	MaxFileBytes int64
+
 	// Logger receives structured log output. Pi stderr is sanitized and routed here.
 	Logger *slog.Logger
 }
@@ -222,6 +231,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/readyz", s.handleReady)
 	mux.HandleFunc("/v1/rpc", s.handleRPC)
+	if s.cfg.WorkspaceDir != "" {
+		mux.HandleFunc("/v1/tree", s.handleTree)
+		mux.HandleFunc("/v1/files", s.handleFiles)
+		mux.HandleFunc("/v1/file/write", s.handleFileWrite)
+		mux.HandleFunc("/v1/template", s.handleTemplate)
+	}
 
 	srv := &http.Server{
 		Addr:    s.cfg.Addr,

@@ -118,6 +118,7 @@ func main() {
 		MaxMessageBytes: maxMsgBytes,
 		AgentDir:        agentDir,
 		ExtensionDir:    extensionDir,
+		WorkspaceDir:    workspace,
 		Logger:          logger,
 	})
 	if err != nil {

@@ -19,36 +19,27 @@ package controller
 import (
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ubiv1alpha1 "github.com/yfxue/pi-agent-operator/api/v1alpha1"
 )
 
-// setCondition upserts a condition on the PiWorker status. Reason and Message are always
-// populated because the Kubernetes API rejects conditions with an empty reason.
+// setCondition upserts a condition on the PiWorker status.
 func setCondition(piworker *ubiv1alpha1.PiWorker, condType string, status bool) {
+	reason, message := "False", "Condition is false"
+	if status {
+		reason, message = "True", "Condition is true"
+	}
+	setDetailedCondition(piworker, condType, status, reason, message)
+}
+
+func setDetailedCondition(piworker *ubiv1alpha1.PiWorker, condType string, status bool, reason, message string) {
 	condStatus := metav1.ConditionFalse
-	reason := "False"
-	message := "Condition is false"
 	if status {
 		condStatus = metav1.ConditionTrue
-		reason = "True"
-		message = "Condition is true"
 	}
-	for i, c := range piworker.Status.Conditions {
-		if c.Type == condType {
-			if c.Status == condStatus {
-				return
-			}
-			piworker.Status.Conditions[i].Status = condStatus
-			piworker.Status.Conditions[i].Reason = reason
-			piworker.Status.Conditions[i].Message = message
-			piworker.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now())
-			piworker.Status.Conditions[i].ObservedGeneration = piworker.Generation
-			return
-		}
-	}
-	piworker.Status.Conditions = append(piworker.Status.Conditions, metav1.Condition{
+	meta.SetStatusCondition(&piworker.Status.Conditions, metav1.Condition{
 		Type:               condType,
 		Status:             condStatus,
 		Reason:             reason,

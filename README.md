@@ -18,16 +18,17 @@ flowchart TB
             litellm["LiteLLM proxy"]
             service["ClusterIP Service"]
         end
-        webc["webcontainer (Next.js)"]
+        creator["PiWorker creator"]
+        pvc["Longhorn PVC<br/>workspace + agent configuration"]
 
-        webc -- "creates PiWorker CR" --> ctrl
+        creator -- "creates PiWorker CR" --> ctrl
         ctrl -- "reconciles" --> workload
+        ctrl -- "provisions" --> pvc
         workload --> bridge --> pi
+        workload -. "mounts /workspace" .-> pvc
         pi -- "model traffic" --> litellm --> llm["upstream LLMs"]
         client["In-cluster client"] -- "bearer token" --> service --> bridge
     end
-    workload -. "workspace + agent configuration" .-> nfsserver["NFS server<br/>/srv/nfs/shared/&lt;PiWorker.name&gt;"]
-    webc -. "scaffolds workspace dir" .-> nfsserver
 ```
 
 
@@ -38,14 +39,14 @@ flowchart TB
   [Kubebuilder](https://book.kubebuilder.io/) scaffolding).
 - **Kubebuilder** — CRD generation, controller scaffolding, RBAC markers, envtest.
 - **Kustomize** — deployment manifests (`config/`), per-environment patches.
-- **Docker / BuildKit** — two images: a distroless controller (`Dockerfile`) and a
+- **Docker / BuildKit** — two images: an Alpine-based controller (`Dockerfile`) and a
   Node-based worker (`Dockerfile.worker`).
 - **Node.js 22 + `@earendil-works/pi-coding-agent`** — the real Pi coding agent baked
   into the worker image, plus a baked-in LiteLLM provider extension.
 - **LiteLLM** — OpenAI-compatible proxy the agent routes model traffic through.
-- **NFS (v3)** — operator-managed per-workspace mount (`<share>/<PiWorker.name>`) so the
-  agent workspace and configuration persist alongside the webcontainer frontend.
-- **envtest** — in-cluster controller behavior tests (`make test`).
+- **Longhorn** — a per-PiWorker ReadWriteOnce PVC persists the agent workspace and
+  configuration.
+- **envtest** — controller behavior tests against a local Kubernetes API server (`make test`).
 
 ## Description
 
@@ -69,7 +70,7 @@ JSON object; one Pi stdout JSONL record becomes one outbound text frame. See the
 
 ### Why two images
 
-- `Dockerfile` builds the **controller manager** (distroless, reconciles resources).
+- `Dockerfile` builds the **controller manager** (Alpine-based, reconciles resources).
 - `Dockerfile.worker` builds the **worker image** (the bridge binary + the pinned
   `@earendil-works/pi-coding-agent` + Node + tools + a baked-in LiteLLM provider
   extension). The controller uses the operator-configured image by default; trusted
@@ -79,7 +80,8 @@ JSON object; one Pi stdout JSONL record becomes one outbound text frame. See the
 
 - Go 1.26+
 - Docker (or Podman)
-- A Kubernetes cluster.
+- A Kubernetes cluster with Longhorn installed and a working StorageClass named `longhorn`
+  for automatically provisioned workspaces. Its capacity and provisioning must be available.
 - A reachable **LiteLLM** proxy exposing the OpenAI-compatible `/v1` API.
 
 ### Configuration
@@ -92,41 +94,54 @@ The manager requires `--worker-image` (set via `WORKER_IMAGE` in
   `kubernetes.io/dockerconfigjson` Secret the worker Pod uses to pull the worker image.
 - `--ingress-domain` and `--ingress-tls-secret` are accepted only as deprecated no-ops
   for compatibility with existing manager deployments.
-- `--nfs-server` / `--nfs-share` (optional) — when both are set, each worker Pod mounts
-  `<nfs-share>/<PiWorker.name>` at `/workspace` over NFS (v3) instead of an ephemeral
-  emptyDir. This aligns the agent workspace with the directory an upstream frontend
-  (e.g. webcontainer) scaffolds under the same share. The writable Pi agent configuration is
-  kept at `/workspace/.pi/agent`; the bridge launches Pi with `--no-session`.
+Legacy NFS manager arguments are no longer supported; remove them from external deployment
+manifests before starting the new manager, or it will fail to start.
 
 
 ### Building the two images
 
-```sh
-# Controller manager image (Dockerfile)
-make docker-build docker-push IMG=<registry>/piworker-controller:<tag>
+Replace these example image references with your registry and new tags:
 
-# Worker image (Dockerfile.worker) — bridge + Pi runtime. docker-build-worker depends on
-# build-bridge, so the linux bridge binary (bin/bridge) is built first automatically.
-make docker-build-worker docker-push-worker WORKER_IMG=<registry>/piworker-worker:<tag>
+```sh
+CONTROLLER_IMG=registry.example.com/piworker-controller:v1
+WORKER_IMG=registry.example.com/piworker-worker:v1
+
+# Controller manager image (Dockerfile)
+make docker-build docker-push IMG="$CONTROLLER_IMG"
+
+# Worker image (Dockerfile.worker). This first builds the Linux bridge in bin/bridge.
+make docker-build-worker docker-push-worker WORKER_IMG="$WORKER_IMG"
 ```
 
-On an arm64 host building for an amd64 cluster, set `PLATFORM=linux/amd64` for both image
-builds and also set `BRIDGE_GOARCH=amd64` for the worker build.
+On an arm64 host building for an amd64 cluster, add `PLATFORM=linux/amd64` to both build
+commands and also add `BRIDGE_GOARCH=amd64` to the worker build command.
 
-Use new, distinct image tags when releasing these changes. Before deploying the new controller,
-update `WORKER_IMAGE` in `config/manager/manager.yaml` to the new worker tag; the existing
-`v0.1.2` value does not contain the constitution. Update any existing PiWorker's explicit
-`spec.workerImage` override as well, since it takes precedence over the manager default. Then
-install the updated CRD and deploy the controller using the new controller tag:
+Use new, distinct image tags when releasing changes. Before deploying, set `WORKER_IMAGE` in
+`config/manager/manager.yaml` to the new worker image; its current `v0.1.2` value is outdated.
+An explicit `spec.workerImage` takes precedence over that manager default and must also be
+updated where used. `make deploy IMG=...` changes the controller image, not `WORKER_IMAGE`.
+
+Before deploying or recreating a workload from an older installation, stop writers and back up
+any data you need to keep while it is still accessible, including hidden files. Stop the old
+manager and clean up your old workspace resources yourself before deploying the new manager or
+recreating the PiWorker. Old workspace data is **not automatically transferred**. An ephemeral
+workspace can disappear when its Pod is removed, so back it up first. Do not delete a retained
+Longhorn claim or its namespace if you intend to reuse its data.
+
+For a private controller image, create `piworker-system` and the manager image pull Secret in
+that namespace before deployment, as described in [Getting Started](#getting-started). Install
+the CRD and deploy the controller with the new controller tag:
 
 ```sh
 make install
-make deploy IMG=<registry>/piworker-controller:<new-tag>
+make deploy IMG="$CONTROLLER_IMG"
+kubectl rollout status deployment/piworker-controller-manager -n piworker-system
 ```
 
 The manager manifest uses the `controller:latest` Kustomize placeholder so `make deploy IMG=...`
-can substitute the chosen image. Existing Pods use `IfNotPresent`, so reusing a mutable tag may
-leave an old image running.
+can substitute the chosen image. Worker Pods use `IfNotPresent`, so reusing a mutable tag may
+leave an old image running. `make install` regenerates CRD/RBAC manifests; `make deploy` also
+updates `config/manager/kustomization.yaml`. Both may download build tools.
 
 ### Verifying the worker runtime
 
@@ -176,8 +191,9 @@ pi --provider litellm --model "$PI_LITELLM_MODEL"
 ```
 
 The permanent fix requires deploying the updated **controller**, which reconciles the new
-container environment and rolls the worker Pod. Rebuilding only the worker image does not
-change an existing Pod's environment. If a PiWorker explicitly sets `spec.workerImage`,
+container environment and rolls an eligible worker Pod. Follow the backup and old-resource
+cleanup instructions above before deployment or recreation. Rebuilding only the worker image
+does not change an existing Pod's environment. If a PiWorker explicitly sets `spec.workerImage`,
 update that field when releasing a new worker image; it overrides the manager default.
 
 ### Creating a PiWorker
@@ -188,17 +204,22 @@ Pod as a file — no `kubectl create secret` for it is needed. The client bearer
 **auto-generated** by the controller into an owned Secret and exposed in
 `.status.bearerTokenSecretRef`.
 
-If the worker image lives in a private registry, create a pull Secret of type
-`kubernetes.io/dockerconfigjson` in the namespace where the `PiWorker` will live:
+Create the `agents` namespace if it does not exist. If the worker image lives in a private
+registry, create a `kubernetes.io/dockerconfigjson` pull Secret in that namespace. Substitute
+your registry server, username and password for these examples:
 
 ```sh
 kubectl create namespace agents
-
+REGISTRY_SERVER=registry.example.com
+REGISTRY_USER=example-user
+# Set REGISTRY_PASSWORD securely in your shell first.
 kubectl create secret docker-registry pull-secret -n agents \
-  --docker-server=ghcr.io \
-  --docker-username=<user> \
-  --docker-password=$GITHUB_TOKEN
+  --docker-server="$REGISTRY_SERVER" \
+  --docker-username="$REGISTRY_USER" \
+  --docker-password="$REGISTRY_PASSWORD"
 ```
+
+Protect the registry credentials; command arguments may be visible to local users.
 
 Apply a `PiWorker`:
 
@@ -247,8 +268,6 @@ The Service uses plaintext `ws://`, so the token and RPC data are unencrypted on
 it with trusted networking and transport encryption as appropriate, including between any proxy
 and the Service. A port-forward is for authorized local access, not a public TLS endpoint.
 
-### Migrating from operator-managed Ingress
-
 During reconciliation the operator checks the deterministic legacy Ingress name and the name
 previously recorded in `.status.ingressName`, deleting either if controlled by the PiWorker.
 Other Ingresses are not deleted automatically. Existing operator-managed public URLs stop working;
@@ -282,62 +301,81 @@ instance as a remote-code-execution sandbox:
 
 ### Workspace persistence
 
-The agent workspace is one of three, chosen in this order:
+By default, the operator provisions a **Longhorn** PVC in the PiWorker's namespace and mounts it
+at `/workspace`. The claim uses StorageClass `longhorn`, `ReadWriteOnce`, and a request of `1Gi`
+for a newly created PVC unless `spec.workspace.storage` specifies another positive Kubernetes
+storage quantity (for example `10Gi`). Changes to an existing automatic PVC's requested size
+only support expansion, not shrinking; expansion also requires support from the StorageClass
+and storage provider. Omitting `storage` does not reset an existing PVC to `1Gi`.
 
-1. **NFS** (operator-wide, recommended with an upstream frontend) — when the manager runs
-   with `--nfs-server`/`--nfs-share`, every worker Pod mounts
-   `<nfs-share>/<PiWorker.name>` at `/workspace` over NFS. The directory must already exist
-   under the share (typically scaffolded by a frontend like webcontainer). The Pi agent
-   configuration is stored in `/workspace/.pi/agent`; the bridge uses `--no-session` rather
-   than persisting Pi sessions. The Deployment uses a `Recreate` rollout strategy so two pods
-   never write the same NFS directory at once.
-2. **PVC** — set `spec.workspace.persistentVolumeClaimName` to an existing same-namespace
-   PVC for durable work without operator-level NFS (also `Recreate` rollout).
-3. **emptyDir** (default) — ephemeral, erased on pod recreation (`RollingUpdate` rollout).
+The automatic claim survives deletion of the PiWorker and is reused when a PiWorker with the
+**same name in the same namespace** is recreated. Its name is `pww-` followed by the first 56
+hex characters of the SHA-256 hash of the full PiWorker name; it is also reported in status.
+The PVC's identity matters: do not replace, delete or manually pre-create it. Selecting a
+user-provided PVC or a subPath is not supported. Pi's writable agent configuration is in
+`/workspace/.pi/agent`; the bridge uses
+`--no-session` rather than persisting Pi sessions. The Deployment uses `Recreate` to avoid
+overlap during a rollout; it is not a distributed lock. RWO allows multiple Pods on the same
+node, and manual Pod deletion or forced node cleanup can still cause overlapping writers.
 
+**Retention is not a backup.** Deleting the PVC or its backing Longhorn volume, or deleting
+its namespace, can destroy the workspace; the PV's reclaim policy determines what happens to
+the backing storage after claim deletion. Storage failure, administrative actions, or lost
+Longhorn replicas can also cause data loss. Back up and test restoration separately before
+upgrades and routinely thereafter. Do not delete the namespace or claim while expecting the
+operator to preserve its contents.
+
+Longhorn workspaces are not automatically shared with other frontends or synchronized with
+previous shared directories.
 
 ## Getting Started
 
-### Prerequisites
-- go version v1.24.6+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
-
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+Use the prerequisites, two-image build, configuration, and deployment instructions above.
+The current `config/manager/manager.yaml` expects a `pull-secret` in `piworker-system` for
+its own controller image and sets `WORKER_IMAGE_PULL_SECRET` to `pull-secret` for worker Pods.
+For private images, create the corresponding registry Secrets separately in `piworker-system`
+and every PiWorker namespace. For example, before deploying a private controller image, create
+the namespace if needed and use your registry credentials:
 
 ```sh
-make docker-build docker-push IMG=<some-registry>/piworker:tag
+kubectl create namespace piworker-system
+REGISTRY_SERVER=registry.example.com
+REGISTRY_USER=example-user
+# Set REGISTRY_PASSWORD securely in your shell first.
+kubectl create secret docker-registry pull-secret -n piworker-system \
+  --docker-server="$REGISTRY_SERVER" \
+  --docker-username="$REGISTRY_USER" \
+  --docker-password="$REGISTRY_PASSWORD"
 ```
 
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
+Command arguments may expose credentials to local users. If a pull Secret is not needed, adjust
+the manager's `imagePullSecrets` and `WORKER_IMAGE_PULL_SECRET` configuration. The deployer
+needs permission to install cluster-scoped CRDs and RBAC as well as namespaced resources.
 
-**Install the CRDs into the cluster:**
-
-```sh
-make install
-```
-
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
-
-```sh
-make deploy IMG=<some-registry>/piworker:tag
-```
-
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
-
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
+For the sample, create the `agents` namespace, set `model`, `litellm.baseURL` and
+`litellm.apiKey` in `config/samples/ubi_v1alpha1_piworker.yaml`, and create the worker pull
+Secret there if needed. The inline key is readable in the PiWorker spec. Then apply and inspect:
 
 ```sh
 kubectl apply -k config/samples/
+kubectl get piworker my-agent -n agents -o yaml
+kubectl get pvc -n agents
+kubectl get pods -n agents
 ```
 
->**NOTE**: Ensure that the samples has default values to test it out.
+The YAML output includes the inline API key; handle it as sensitive data. Check the PiWorker's
+`Ready` and `WorkspaceReady` conditions and `.status.workspacePVCName`; inspect the Pod and
+PVC events if provisioning or startup is pending. See [Creating a PiWorker](#creating-a-piworker)
+for the token and connection commands.
+
+To run the repository's Go/envtest suite:
+
+```sh
+make test
+```
+
+This target regenerates manifests and code, runs `go fmt` and `go vet`, may download tools and
+Kubernetes envtest binaries, and writes `cover.out`. Run it in an appropriate working tree.
 
 ### To Uninstall
 **Delete the instances (CRs) from the cluster:**
@@ -364,16 +402,16 @@ Following the options to release and provide this solution to the users.
 
 ### By providing a bundle with all YAML files
 
-1. Build the installer for the image built and published in the registry:
+1. Set `WORKER_IMAGE` and pull Secret settings in `config/manager/manager.yaml`, then build
+   the installer for the published controller image:
 
 ```sh
-make build-installer IMG=<some-registry>/piworker:tag
+make build-installer IMG="$CONTROLLER_IMG"
 ```
 
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
+This target regenerates manifests and code, updates `config/manager/kustomization.yaml`, and
+writes `dist/install.yaml` with the Kustomize resources. It does not install Longhorn or create
+registry pull Secrets.
 
 2. Using the installer
 

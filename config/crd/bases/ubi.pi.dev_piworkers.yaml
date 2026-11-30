@@ -187,21 +187,12 @@ spec:
               workspace:
                 description: workspace configures the agent working directory.
                 properties:
-                  persistentVolumeClaimName:
+                  storage:
                     description: |-
-                      persistentVolumeClaimName, when set, mounts an existing same-namespace PVC at
-                      /workspace for durable work. When omitted an emptyDir is used.
-                    maxLength: 253
-                    type: string
-                  subPath:
-                    description: |-
-                      subPath, when set, mounts only this subdirectory within the PVC at /workspace
-                      instead of the PVC root. The subdirectory must already exist on the backing volume;
-                      subPath does not auto-create it. Use this to share one PVC across PiWorkers, each
-                      pinned to a different subdirectory. Has no effect when persistentVolumeClaimName is
-                      unset (emptyDir workspace) or with operator-wide NFS (which bakes the per-PiWorker
-                      subdirectory into the volume path directly).
-                    maxLength: 253
+                      storage is the requested capacity for the automatically provisioned Longhorn PVC.
+                      It must be a positive Kubernetes quantity. When omitted, only newly created PVCs
+                      default to 1Gi; an existing PVC is not reset to that size. Subsequent changes only
+                      support expansion, not shrinking.
                     type: string
                 type: object
             required:
@@ -229,9 +220,6 @@ spec:
                     maxLength: 253
                     minLength: 1
                     type: string
-                required:
-                - key
-                - name
                 type: object
               conditions:
                 description: conditions represent the current state of the PiWorker
@@ -316,6 +304,17 @@ spec:
                 type: string
               workloadName:
                 description: workloadName is the name of the managed Deployment.
+                type: string
+              workspacePVCName:
+                description: |-
+                  workspacePVCName records the name of the automatically provisioned workspace PVC.
+                  Together with workspacePVCUID, it lets the controller identify that PVC across
+                  reconciliations.
+                type: string
+              workspacePVCUID:
+                description: |-
+                  workspacePVCUID records the UID of the automatically provisioned workspace PVC,
+                  distinguishing it from a different PVC with the same name.
                 type: string
             type: object
         required:

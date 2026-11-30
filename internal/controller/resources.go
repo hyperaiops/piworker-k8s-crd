@@ -18,7 +18,6 @@ package controller
 
 import (
 	"fmt"
-	"path"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,13 +39,6 @@ type Config struct {
 	// IngressDomain and TLSSecretName are retained for compatibility and ignored.
 	IngressDomain string
 	TLSSecretName string
-	// NFSServer, when set together with NFSShare, backs each worker Pod's /workspace with an
-	// NFS volume mounted at <NFSShare>/<PiWorker.name>. Lets the operator mount pre-existing
-	// per-workspace directories (e.g. scaffolded by an upstream frontend) without a PVC.
-	NFSServer string
-	// NFSShare is the exported NFS directory holding per-workspace subdirectories, e.g.
-	// /srv/nfs/shared. Each PiWorker mounts the <NFSShare>/<PiWorker.name> subdirectory.
-	NFSShare string
 }
 
 // desiredDeployment builds the worker Deployment for a PiWorker. Credentials are projected
@@ -64,7 +56,7 @@ func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n
 		workerImagePullSecret = r.Config.WorkerImagePullSecret
 	}
 
-	volumes, mounts := workerVolumes(piworker, n, r.Config)
+	volumes, mounts := workerVolumes(piworker, n)
 
 	resources := piworker.Spec.Resources
 	if resources.Requests == nil {
@@ -74,22 +66,8 @@ func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n
 		resources.Limits = defaultResourceLimits()
 	}
 
+	// Recreate prevents overlapping Pods from this Deployment writing the same workspace.
 	strategy := appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
-	// A durable workspace (operator-wide NFS mount or an explicit PVC) is shared state that
-	// must not race two pods writing the same directory — use Recreate so the old pod exits
-	// before the new one starts. Ephemeral emptyDir workspaces roll freely.
-	if !durableWorkspace(piworker, r.Config) {
-		strategy.Type = appsv1.RollingUpdateDeploymentStrategyType
-		// Match the API-server defaults so the desired spec equals the live one and the
-		// reconciler's merge patch is empty when there is no drift; otherwise the patch is
-		// non-empty every reconcile, racing the Deployment controller and stalling
-		// status.observedGeneration (Available never flips).
-		twofive := intstr.FromString("25%")
-		strategy.RollingUpdate = &appsv1.RollingUpdateDeployment{
-			MaxUnavailable: &twofive,
-			MaxSurge:       &twofive,
-		}
-	}
 
 	podSpec := corev1.PodSpec{
 		AutomountServiceAccountToken: ptr(false),
@@ -100,10 +78,11 @@ func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n
 		DNSPolicy:                     corev1.DNSClusterFirst,
 		SchedulerName:                 "default-scheduler",
 		SecurityContext: &corev1.PodSecurityContext{
-			RunAsNonRoot: ptr(true),
-			RunAsUser:    ptr(int64(10001)),
-			RunAsGroup:   ptr(int64(10001)),
-			FSGroup:      ptr(int64(10001)),
+			RunAsNonRoot:        ptr(true),
+			RunAsUser:           ptr(int64(10001)),
+			RunAsGroup:          ptr(int64(10001)),
+			FSGroup:             ptr(int64(10001)),
+			FSGroupChangePolicy: ptr(corev1.FSGroupChangeOnRootMismatch),
 			SeccompProfile: &corev1.SeccompProfile{
 				Type: corev1.SeccompProfileTypeRuntimeDefault,
 			},
@@ -207,8 +186,8 @@ func (r *PiWorkerReconciler) desiredService(piworker *ubiv1alpha1.PiWorker, n na
 	}
 }
 
-func workerVolumes(piworker *ubiv1alpha1.PiWorker, n names, cfg Config) ([]corev1.Volume, []corev1.VolumeMount) {
-	workspaceVol, workspaceSubPath := workspaceVolume(piworker, cfg)
+func workerVolumes(piworker *ubiv1alpha1.PiWorker, n names) ([]corev1.Volume, []corev1.VolumeMount) {
+	workspaceVol := workspaceVolume(piworker)
 	volumes := []corev1.Volume{
 		workspaceVol,
 		{Name: "pi-home", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
@@ -216,12 +195,8 @@ func workerVolumes(piworker *ubiv1alpha1.PiWorker, n names, cfg Config) ([]corev
 		litellmSecretVolume(n),
 		clientSecretVolume(piworker),
 	}
-	workspaceMount := corev1.VolumeMount{Name: "workspace", MountPath: "/workspace"}
-	if workspaceSubPath != "" {
-		workspaceMount.SubPath = workspaceSubPath
-	}
 	mounts := []corev1.VolumeMount{
-		workspaceMount,
+		{Name: "workspace", MountPath: "/workspace"},
 		{Name: "pi-home", MountPath: "/home/pi"},
 		{Name: "tmp", MountPath: "/tmp"},
 		{Name: "litellm-secret", MountPath: "/secrets/litellm", ReadOnly: true},
@@ -230,43 +205,16 @@ func workerVolumes(piworker *ubiv1alpha1.PiWorker, n names, cfg Config) ([]corev
 	return volumes, mounts
 }
 
-// workspaceVolume returns the workspace Volume and, when applicable, the subPath to mount
-// within it. NFS takes precedence (operator-wide, per-PiWorker subdirectory), then an
-// explicit PVC, then an ephemeral emptyDir.
-func workspaceVolume(piworker *ubiv1alpha1.PiWorker, cfg Config) (corev1.Volume, string) {
-	if cfg.NFSServer != "" && cfg.NFSShare != "" {
-		// Mount the per-workspace subdirectory directly. The NFS server only exports the
-		// share root, but mounting <share>/<PiWorker.name> as the volume path (rather than
-		// mounting the root and using a subPath) avoids a root-share mount that some servers
-		// deny even when the subdirectory is exported/accessible.
-		return corev1.Volume{
-			Name: "workspace",
-			VolumeSource: corev1.VolumeSource{
-				NFS: &corev1.NFSVolumeSource{
-					Server:   cfg.NFSServer,
-					Path:     path.Join(cfg.NFSShare, piworker.Name),
-					ReadOnly: false,
-				},
+// workspaceVolume returns the automatically provisioned workspace volume.
+func workspaceVolume(piworker *ubiv1alpha1.PiWorker) corev1.Volume {
+	return corev1.Volume{
+		Name: "workspace",
+		VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: workspaceClaimName(piworker),
 			},
-		}, ""
+		},
 	}
-	if pvc := piworker.Spec.Workspace.PersistentVolumeClaimName; pvc != "" {
-		return corev1.Volume{
-			Name: "workspace",
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: pvc,
-				},
-			},
-		}, piworker.Spec.Workspace.SubPath
-	}
-	return corev1.Volume{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}, ""
-}
-
-// durableWorkspace reports whether the workspace is backed by shared/persistent storage
-// (operator-wide NFS or an explicit PVC) rather than an ephemeral emptyDir.
-func durableWorkspace(piworker *ubiv1alpha1.PiWorker, cfg Config) bool {
-	return (cfg.NFSServer != "" && cfg.NFSShare != "") || piworker.Spec.Workspace.PersistentVolumeClaimName != ""
 }
 
 func litellmSecretVolume(n names) corev1.Volume {
