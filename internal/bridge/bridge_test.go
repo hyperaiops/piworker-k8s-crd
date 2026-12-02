@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -128,7 +129,7 @@ func writeFile(path, content string) error {
 }
 
 func TestAuthenticateRejectsMissingToken(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
 	rr := httptest.NewRecorder()
 	srv.authenticate(rr, req)
@@ -138,7 +139,7 @@ func TestAuthenticateRejectsMissingToken(t *testing.T) {
 }
 
 func TestAuthenticateRejectsBadToken(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
 	rr := httptest.NewRecorder()
@@ -151,7 +152,7 @@ func TestAuthenticateRejectsBadToken(t *testing.T) {
 }
 
 func TestAuthenticateRejectsEmptyTokenFile(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, " \n", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, " \n", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
 	req.Header.Set("Authorization", "Bearer "+string(rune(0x00a0)))
 	rr := httptest.NewRecorder()
@@ -164,7 +165,7 @@ func TestAuthenticateRejectsEmptyTokenFile(t *testing.T) {
 }
 
 func TestAuthenticateAcceptsGoodToken(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	rr := httptest.NewRecorder()
@@ -174,7 +175,7 @@ func TestAuthenticateAcceptsGoodToken(t *testing.T) {
 }
 
 func TestOriginAllowed(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", func(c *Config) {
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", func(c *Config) {
 		c.AllowedOrigins = []string{"https://console.example.com"}
 	})
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
@@ -195,7 +196,7 @@ func TestOriginAllowed(t *testing.T) {
 }
 
 func TestOriginRejectedWhenNoneConfigured(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
 	req.Header.Set("Origin", "https://evil.example.com")
 	if srv.checkOrigin(req) {
@@ -230,7 +231,7 @@ func TestValidateCommand(t *testing.T) {
 
 func TestSessionForwardsJSONL(t *testing.T) {
 	agent := newFakeAgent(true)
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return agent, nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return agent, nil }, "secret", nil)
 
 	hs := httptest.NewServer(http.HandlerFunc(srv.handleRPC))
 	defer hs.Close()
@@ -263,7 +264,7 @@ func TestSessionForwardsJSONL(t *testing.T) {
 
 func TestSessionRejectsBinary(t *testing.T) {
 	agent := newFakeAgent(true)
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return agent, nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return agent, nil }, "secret", nil)
 
 	hs := httptest.NewServer(http.HandlerFunc(srv.handleRPC))
 	defer hs.Close()
@@ -302,7 +303,7 @@ func TestSessionLimitOne(t *testing.T) {
 	blocker := newFakeAgent(false)
 	var startedMu sync.Mutex
 	started := 0
-	factory := func(ctx context.Context) (Agent, error) {
+	factory := func(ctx context.Context, _ []string) (Agent, error) {
 		startedMu.Lock()
 		started++
 		startedMu.Unlock()
@@ -339,7 +340,7 @@ func TestSessionLimitOne(t *testing.T) {
 }
 
 func TestAuthenticateNoTokenFile(t *testing.T) {
-	srv := newTestServer(t, func(ctx context.Context) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
+	srv := newTestServer(t, func(ctx context.Context, _ []string) (Agent, error) { return newFakeAgent(false), nil }, "secret", nil)
 	// Point at a missing path.
 	srv.cfg.TokenPath = "/nonexistent/token"
 	req := httptest.NewRequest(http.MethodGet, "/v1/rpc", nil)
@@ -357,7 +358,7 @@ func TestNewServerValidation(t *testing.T) {
 	if _, err := NewServer(Config{Addr: ":8080"}); err == nil {
 		t.Fatalf("expected error without agent factory")
 	}
-	if _, err := NewServer(Config{Addr: ":8080", Agent: func(context.Context) (Agent, error) { return nil, nil }}); err == nil {
+	if _, err := NewServer(Config{Addr: ":8080", Agent: func(context.Context, []string) (Agent, error) { return nil, nil }}); err == nil {
 		t.Fatalf("expected error without token path")
 	}
 }
@@ -419,5 +420,38 @@ func TestLinkExtensionsNoOpWhenEmpty(t *testing.T) {
 func TestLinkExtensionsMissingSourceFails(t *testing.T) {
 	if err := linkExtensions(t.TempDir(), "/no/such/extension/dir"); err == nil {
 		t.Fatalf("expected error for missing extension dir")
+	}
+}
+
+func TestSessionArgsFromQuery(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    []string
+		wantErr bool
+	}{
+		{raw: "", want: nil},
+		{raw: "continue", want: []string{"--continue"}},
+		{raw: "01a21191-4429-7db7-9e60-755416e40aa6", want: []string{"--session", "01a21191-4429-7db7-9e60-755416e40aa6"}},
+		{raw: "01A21191-4429-7DB7-9E60-755416E40AA6", want: []string{"--session", "01A21191-4429-7DB7-9E60-755416E40AA6"}},
+		{raw: "../../etc/passwd", wantErr: true},
+		{raw: "--resume", wantErr: true},
+		{raw: "01a21191", wantErr: true}, // partial IDs rejected: listing and resume must stay unambiguous
+		{raw: "continue ", wantErr: true},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			got, err := sessionArgsFromQuery(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("sessionArgsFromQuery(%q) = %v, want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sessionArgsFromQuery(%q) unexpected error: %v", tc.raw, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("sessionArgsFromQuery(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
 	}
 }

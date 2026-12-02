@@ -51,21 +51,19 @@ type PiAgentConfig struct {
 	// HomeDir is the HOME / Pi state directory.
 	HomeDir string
 
-	// NoSession disables session persistence for headless RPC use.
-	NoSession bool
-
 	// Env is additional environment for the child (e.g. PATH). The bridge adds the
 	// LiteLLM/OpenAI-compatible provider configuration.
 	Env []string
 }
 
 // PiAgentFactory returns an AgentFactory bound to cfg that spawns `pi --mode rpc`.
+// Sessions are persisted under <PI_CODING_AGENT_DIR>/sessions (on the workspace
+// PVC in the PiWorker pod); callers resume them via the sessionArgs parameter
+// (e.g. ["--continue"] or ["--session", "<id>"]).
 func PiAgentFactory(cfg PiAgentConfig) AgentFactory {
-	return func(ctx context.Context) (Agent, error) {
+	return func(ctx context.Context, sessionArgs []string) (Agent, error) {
 		args := []string{"--mode", "rpc"}
-		if cfg.NoSession {
-			args = append(args, "--no-session")
-		}
+		args = append(args, sessionArgs...)
 		args = append(args, "--provider", "litellm")
 		args = append(args, "--model", cfg.Model)
 		args = append(args, "--append-system-prompt", constitution)

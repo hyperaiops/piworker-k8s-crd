@@ -44,6 +44,7 @@ type Config struct {
 // desiredDeployment builds the worker Deployment for a PiWorker. Credentials are projected
 // from Secrets as files; the controller never reads Secret data.
 func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n names) *appsv1.Deployment {
+	const agentDir = "/workspace/.pi/agent"
 	labels := labels(piworker)
 	replicas := int32(1)
 
@@ -107,12 +108,13 @@ func (r *PiWorkerReconciler) desiredDeployment(piworker *ubiv1alpha1.PiWorker, n
 					"--home-dir=/home/pi",
 					// Keep the writable Pi agent configuration inside the mounted workspace.
 					// The bridge separately starts Pi with --no-session.
-					"--agent-dir=/workspace/.pi/agent",
+					"--agent-dir=" + agentDir,
 				},
 				// Share configuration with Pi launched manually via kubectl exec. The API
 				// key itself remains in the projected Secret file, never in the environment.
 				Env: []corev1.EnvVar{
-					{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.pi/agent"},
+					{Name: "PI_CODING_AGENT_DIR", Value: agentDir},
+					{Name: "PI_AGENT_HOME", Value: agentDir},
 					{Name: "PI_LITELLM_BASE_URL", Value: piworker.Spec.LiteLLM.BaseURL},
 					{Name: "PI_LITELLM_MODEL", Value: piworker.Spec.Model},
 					{Name: "PI_LITELLM_API_KEY_FILE", Value: "/secrets/litellm/" + litellmAPIKeyKey},

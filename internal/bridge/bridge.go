@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -236,6 +237,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		mux.HandleFunc("/v1/files", s.handleFiles)
 		mux.HandleFunc("/v1/file/write", s.handleFileWrite)
 		mux.HandleFunc("/v1/template", s.handleTemplate)
+		mux.HandleFunc("/v1/sessions", s.handleSessions)
 	}
 
 	srv := &http.Server{
@@ -307,8 +309,35 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	// may idle while the agent runs tools. Per-message deadlines are applied by the session.
 	conn.SetReadLimit(s.cfg.MaxMessageBytes)
 
-	s.serveSession(r.Context(), conn)
+	sessionArgs, err := sessionArgsFromQuery(r.URL.Query().Get("session"))
+	if err != nil {
+		_ = conn.Close(websocket.StatusInvalidFramePayloadData, "invalid session parameter")
+		return
+	}
+
+	s.serveSession(r.Context(), conn, sessionArgs)
 }
+
+// sessionArgsFromQuery maps the ?session= RPC parameter to Pi CLI flags. Accepted
+// values: empty (fresh session), "continue" (resume the most recent session for
+// this workspace), or a UUID (resume that specific session; Pi also accepts a
+// partial ID, but we require the canonical form to keep the web IDE's session
+// listing and the resume target unambiguous). Anything else is rejected so the
+// parameter can never inject an arbitrary path into the Pi command line.
+func sessionArgsFromQuery(raw string) ([]string, error) {
+	switch {
+	case raw == "":
+		return nil, nil
+	case raw == "continue":
+		return []string{"--continue"}, nil
+	case uuidPattern.MatchString(raw):
+		return []string{"--session", raw}, nil
+	default:
+		return nil, fmt.Errorf("invalid session parameter %q", raw)
+	}
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // authenticate validates the bearer token against the mounted token file in constant time.
 // The token file is re-read on every connection so Secret rotation takes effect for new

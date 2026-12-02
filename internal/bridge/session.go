@@ -29,12 +29,12 @@ import (
 // serveSession runs one Pi RPC subprocess for the lifetime of the WebSocket connection.
 // Inbound frames are validated and written to the agent stdin; agent stdout JSONL records
 // are forwarded unchanged as text frames. The agent is terminated when the connection
-// closes.
-func (s *Server) serveSession(connCtx context.Context, conn *websocket.Conn) {
+// closes. sessionArgs selects the Pi session to start (fresh / --continue / --session <id>).
+func (s *Server) serveSession(connCtx context.Context, conn *websocket.Conn, sessionArgs []string) {
 	ctx, cancel := context.WithCancel(connCtx)
 	defer cancel()
 
-	agent, err := s.cfg.Agent(ctx)
+	agent, err := s.cfg.Agent(ctx, sessionArgs)
 	if err != nil {
 		s.log.Error("failed to start agent", "err", err)
 		_ = conn.Close(websocket.StatusInternalError, "agent start failed")
@@ -190,5 +190,7 @@ type Agent interface {
 	Stop() error
 }
 
-// AgentFactory returns a running Agent bound to the given context.
-type AgentFactory func(ctx context.Context) (Agent, error)
+// AgentFactory returns a running Agent bound to the given context. sessionArgs
+// carries the validated Pi session flags for this connection (["--continue"],
+// ["--session", "<id>"], or empty for a fresh session).
+type AgentFactory func(ctx context.Context, sessionArgs []string) (Agent, error)

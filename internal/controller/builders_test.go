@@ -181,7 +181,9 @@ func TestDesiredDeploymentPiEnvironment(t *testing.T) {
 			r := &PiWorkerReconciler{Scheme: runtime.NewScheme()}
 			dep := r.desiredDeployment(pw, resourceNames(pw))
 			c := dep.Spec.Template.Spec.Containers[0]
+			assertAgentWorkspace(t, dep, pw)
 			want := map[string]string{
+				"PI_AGENT_HOME":           "/workspace/.pi/agent",
 				"PI_CODING_AGENT_DIR":     "/workspace/.pi/agent",
 				"PI_LITELLM_BASE_URL":     pw.Spec.LiteLLM.BaseURL,
 				"PI_LITELLM_MODEL":        pw.Spec.Model,
@@ -304,6 +306,50 @@ func TestDesiredDeploymentWorkspacePVC(t *testing.T) {
 				t.Fatalf("unexpected workspace mount: %+v", mount)
 			}
 		})
+	}
+}
+
+// assertAgentWorkspace checks that both agent directory variables resolve into the
+// writable workspace PVC, including after an existing Deployment is reconciled.
+func assertAgentWorkspace(t *testing.T, dep *appsv1.Deployment, pw *ubiv1alpha1.PiWorker) {
+	t.Helper()
+	if len(dep.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("expected one worker container, got %d", len(dep.Spec.Template.Spec.Containers))
+	}
+	container := dep.Spec.Template.Spec.Containers[0]
+	for _, name := range []string{"PI_AGENT_HOME", "PI_CODING_AGENT_DIR"} {
+		count := 0
+		for _, env := range container.Env {
+			if env.Name == name {
+				count++
+				if env.Value != "/workspace/.pi/agent" || env.ValueFrom != nil {
+					t.Errorf("%s = %+v, want literal /workspace/.pi/agent", name, env)
+				}
+			}
+		}
+		if count != 1 {
+			t.Errorf("expected exactly one %s, got %d", name, count)
+		}
+	}
+	var volume *corev1.Volume
+	for i := range dep.Spec.Template.Spec.Volumes {
+		v := &dep.Spec.Template.Spec.Volumes[i]
+		if v.Name == "workspace" {
+			volume = v
+		}
+	}
+	if volume == nil || volume.PersistentVolumeClaim == nil || volume.PersistentVolumeClaim.ClaimName != workspaceClaimName(pw) || volume.PersistentVolumeClaim.ReadOnly {
+		t.Fatalf("unexpected workspace volume: %+v", volume)
+	}
+	var mount *corev1.VolumeMount
+	for i := range container.VolumeMounts {
+		m := &container.VolumeMounts[i]
+		if m.Name == "workspace" {
+			mount = m
+		}
+	}
+	if mount == nil || mount.MountPath != "/workspace" || mount.SubPath != "" || mount.SubPathExpr != "" || mount.ReadOnly {
+		t.Fatalf("unexpected workspace mount: %+v", mount)
 	}
 }
 

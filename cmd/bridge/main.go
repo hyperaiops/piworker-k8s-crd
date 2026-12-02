@@ -105,7 +105,6 @@ func main() {
 		APIKeyPath:     apiKeyPath,
 		WorkspaceDir:   workspace,
 		HomeDir:        homeDir,
-		NoSession:      true,
 		Env:            extraEnv,
 	})
 

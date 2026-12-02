@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -31,9 +33,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,6 +47,66 @@ import (
 )
 
 const testWorkerImage = "piworker-worker:test"
+
+func TestReconcileDeploymentUpgradesExistingAgentEnvironment(t *testing.T) {
+	ctx := context.Background()
+	pw := newTestPiWorker("agent", "uid-1")
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{ubiv1alpha1.AddToScheme, appsv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &PiWorkerReconciler{Scheme: scheme, Config: Config{WorkerImage: testWorkerImage}}
+	n := resourceNames(pw)
+	existing := r.desiredDeployment(pw, n)
+	if err := controllerutil.SetControllerReference(pw, existing, scheme); err != nil {
+		t.Fatal(err)
+	}
+	existing.UID = types.UID("existing-deployment")
+	// Model the prior release's Pod template, before PI_AGENT_HOME was added.
+	oldEnv := []corev1.EnvVar{
+		{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.pi/agent"},
+		{Name: "PI_LITELLM_BASE_URL", Value: pw.Spec.LiteLLM.BaseURL},
+		{Name: "PI_LITELLM_MODEL", Value: pw.Spec.Model},
+		{Name: "PI_LITELLM_API_KEY_FILE", Value: "/secrets/litellm/" + litellmAPIKeyKey},
+	}
+	existing.Spec.Template.Spec.Containers[0].Env = append([]corev1.EnvVar(nil), oldEnv...)
+	r.Client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+
+	changed, err := r.reconcileDeployment(ctx, pw, n)
+	if err != nil || !changed {
+		t.Fatalf("reconcile old Deployment: changed=%v err=%v", changed, err)
+	}
+	got := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(existing), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.UID != existing.UID {
+		t.Fatalf("Deployment was replaced: UID = %q, want %q", got.UID, existing.UID)
+	}
+	assertAgentWorkspace(t, got, pw)
+	var preserved []corev1.EnvVar
+	for _, env := range got.Spec.Template.Spec.Containers[0].Env {
+		if env.Name != "PI_AGENT_HOME" {
+			preserved = append(preserved, env)
+		}
+	}
+	if !reflect.DeepEqual(preserved, oldEnv) {
+		t.Fatalf("existing environment changed: got %+v, want %+v", preserved, oldEnv)
+	}
+	version := got.ResourceVersion
+	changed, err = r.reconcileDeployment(ctx, pw, n)
+	if err != nil || changed {
+		t.Fatalf("reconcile upgraded Deployment: changed=%v err=%v", changed, err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(existing), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ResourceVersion != version {
+		t.Fatalf("unchanged Deployment was patched: resourceVersion %s -> %s", version, got.ResourceVersion)
+	}
+}
 
 var _ = Describe("PiWorker Controller", func() {
 	Context("When reconciling a resource", func() {
@@ -192,6 +257,8 @@ var _ = Describe("PiWorker Controller", func() {
 			Expect(dep.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
 				Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}},
 			}))
+			Expect(dep.Spec.Template.Spec.Containers[0].VolumeMounts).To(
+				ContainElement(corev1.VolumeMount{Name: "workspace", MountPath: "/workspace"}))
 			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "WorkspaceReady").Status).To(Equal(metav1.ConditionFalse))
 			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "Ready").Status).To(Equal(metav1.ConditionFalse))
 			sc := dep.Spec.Template.Spec.SecurityContext
@@ -204,6 +271,7 @@ var _ = Describe("PiWorker Controller", func() {
 
 			By("verifying manual Pi processes receive the same model and agent configuration")
 			Expect(dep.Spec.Template.Spec.Containers[0].Env).To(ContainElements(
+				corev1.EnvVar{Name: "PI_AGENT_HOME", Value: "/workspace/.pi/agent"},
 				corev1.EnvVar{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.pi/agent"},
 				corev1.EnvVar{Name: "PI_LITELLM_BASE_URL", Value: piworker.Spec.LiteLLM.BaseURL},
 				corev1.EnvVar{Name: "PI_LITELLM_MODEL", Value: piworker.Spec.Model},
@@ -281,6 +349,62 @@ var _ = Describe("PiWorker Controller", func() {
 			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
 			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "WorkspaceReady").Status).To(Equal(metav1.ConditionTrue))
 			Expect(meta.FindStatusCondition(piworker.Status.Conditions, "Ready").Status).To(Equal(metav1.ConditionTrue))
+		})
+
+		It("should update an existing Deployment with the agent home environment", func() {
+			controllerReconciler := &PiWorkerReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{WorkerImage: testWorkerImage},
+			}
+			request := reconcile.Request{NamespacedName: typeNamespacedName}
+			_, err := controllerReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			piworker := &ubiv1alpha1.PiWorker{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, piworker)).To(Succeed())
+			depKey := types.NamespacedName{Name: piworker.Status.WorkloadName, Namespace: resourceNamespace}
+			dep := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, depKey, dep)).To(Succeed())
+			uid := dep.UID
+			var oldEnv []corev1.EnvVar
+			for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
+				if env.Name != "PI_AGENT_HOME" {
+					oldEnv = append(oldEnv, env)
+				}
+			}
+			Expect(dep.Spec.Template.Spec.Containers[0].Env).To(HaveLen(len(oldEnv) + 1))
+			dep.Spec.Template.Spec.Containers[0].Env = oldEnv
+			Expect(k8sClient.Update(ctx, dep)).To(Succeed())
+			legacyVersion := dep.ResourceVersion
+
+			_, err = controllerReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, depKey, dep)).To(Succeed())
+			Expect(dep.UID).To(Equal(uid))
+			Expect(dep.ResourceVersion).NotTo(Equal(legacyVersion))
+			container := dep.Spec.Template.Spec.Containers[0]
+			Expect(container.Env).To(ContainElements(
+				corev1.EnvVar{Name: "PI_AGENT_HOME", Value: "/workspace/.pi/agent"},
+				corev1.EnvVar{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.pi/agent"},
+			))
+			var preserved []corev1.EnvVar
+			for _, env := range container.Env {
+				if env.Name != "PI_AGENT_HOME" {
+					preserved = append(preserved, env)
+				}
+			}
+			Expect(preserved).To(Equal(oldEnv))
+			Expect(container.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "workspace", MountPath: "/workspace"}))
+			Expect(dep.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
+				Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: workspaceClaimName(piworker)}},
+			}))
+
+			version := dep.ResourceVersion
+			_, err = controllerReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, depKey, dep)).To(Succeed())
+			Expect(dep.ResourceVersion).To(Equal(version))
 		})
 
 		It("should set a container port matching the Service target", func() {

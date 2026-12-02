@@ -3,7 +3,8 @@
 // The dependency is installed under this directory's node_modules at image build time
 // (npm ci), so no runtime npm download is needed — the pod has no registry access.
 //
-// The memory store lives at <agentDir>/memories/{MEMORY.md,USER.md} (pi-shared's
-// resolveHome() honors PI_CODING_AGENT_DIR, which the worker sets to
-// /workspace/.pi/agent), so curated memory persists with the workspace across restarts.
+// pi-memory defaults to <resolveHome()>/memories/{MEMORY.md,USER.md}. pi-shared's
+// resolveHome() uses PI_AGENT_HOME, not PI_CODING_AGENT_DIR; worker Pods set
+// PI_AGENT_HOME=/workspace/.pi/agent so the default store is on the workspace PVC.
+// An explicit pi-memory.dataDir overrides this default and may be outside the PVC.
 export { default } from "@amaster.ai/pi-memory/extension";

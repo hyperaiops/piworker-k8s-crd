@@ -117,16 +117,20 @@ On an arm64 host building for an amd64 cluster, add `PLATFORM=linux/amd64` to bo
 commands and also add `BRIDGE_GOARCH=amd64` to the worker build command.
 
 Use new, distinct image tags when releasing changes. Before deploying, set `WORKER_IMAGE` in
-`config/manager/manager.yaml` to the new worker image; its current `v0.1.2` value is outdated.
+`config/manager/manager.yaml` to the intended worker image.
 An explicit `spec.workerImage` takes precedence over that manager default and must also be
 updated where used. `make deploy IMG=...` changes the controller image, not `WORKER_IMAGE`.
 
 Before deploying or recreating a workload from an older installation, stop writers and back up
-any data you need to keep while it is still accessible, including hidden files. Stop the old
-manager and clean up your old workspace resources yourself before deploying the new manager or
-recreating the PiWorker. Old workspace data is **not automatically transferred**. An ephemeral
-workspace can disappear when its Pod is removed, so back it up first. Do not delete a retained
-Longhorn claim or its namespace if you intend to reuse its data.
+any data you need to keep while it is still accessible, including hidden files and any existing
+memory. A Deployment update replaces the worker Pod and disconnects existing clients; the old
+`/home/pi` emptyDir disappears with the Pod. Back up memory stored there (and any custom memory
+location) **before release or Pod replacement**. Memory is not automatically migrated to the
+new default location. Stop the old manager and clean up your old workspace resources yourself
+before deploying the new manager or recreating the PiWorker. Old workspace data is **not
+automatically transferred**. An ephemeral workspace can disappear when its Pod is removed, so
+back it up first. Do not delete a retained Longhorn claim or its namespace if you intend to reuse
+its data; PVC retention is not a backup.
 
 For a private controller image, create `piworker-system` and the manager image pull Secret in
 that namespace before deployment, as described in [Getting Started](#getting-started). Install
@@ -174,16 +178,17 @@ service, paid model, or Kubernetes ingress is exercised.
 
 ### Running Pi directly inside a worker Pod
 
-The controller sets `PI_CODING_AGENT_DIR`, `PI_LITELLM_BASE_URL`, `PI_LITELLM_MODEL`, and
-`PI_LITELLM_API_KEY_FILE` on the worker container so `kubectl exec` shells and the bridge's
-RPC subprocess share the same configuration. API keys remain in mounted Secret files;
-`/login` is not needed for this LiteLLM provider.
+The controller sets `PI_CODING_AGENT_DIR`, `PI_AGENT_HOME`, `PI_LITELLM_BASE_URL`,
+`PI_LITELLM_MODEL`, and `PI_LITELLM_API_KEY_FILE` on the worker container so `kubectl exec`
+shells and the bridge's RPC subprocess share the same configuration. API keys remain in mounted
+Secret files; `/login` is not needed for this LiteLLM provider.
 
 For an existing Pod created by an older controller, configure the current shell manually
 (replace the two placeholders with the PiWorker spec values):
 
 ```sh
 export PI_CODING_AGENT_DIR=/workspace/.pi/agent
+export PI_AGENT_HOME=/workspace/.pi/agent
 export PI_LITELLM_BASE_URL='<spec.litellm.baseURL>'
 export PI_LITELLM_MODEL='<spec.model>'
 export PI_LITELLM_API_KEY_FILE=/secrets/litellm/api-key
@@ -313,10 +318,20 @@ The automatic claim survives deletion of the PiWorker and is reused when a PiWor
 hex characters of the SHA-256 hash of the full PiWorker name; it is also reported in status.
 The PVC's identity matters: do not replace, delete or manually pre-create it. Selecting a
 user-provided PVC or a subPath is not supported. Pi's writable agent configuration is in
-`/workspace/.pi/agent`; the bridge uses
-`--no-session` rather than persisting Pi sessions. The Deployment uses `Recreate` to avoid
-overlap during a rollout; it is not a distributed lock. RWO allows multiple Pods on the same
-node, and manual Pod deletion or forced node cleanup can still cause overlapping writers.
+`/workspace/.pi/agent`. The worker Pod sets both `PI_CODING_AGENT_DIR` and `PI_AGENT_HOME` to
+that directory. The baked-in pi-memory extension uses pi-shared's `resolveHome()`, which reads
+`PI_AGENT_HOME`, not `PI_CODING_AGENT_DIR`. Without an explicit `pi-memory.dataDir`, its default
+files are `/workspace/.pi/agent/memories/MEMORY.md` and
+`/workspace/.pi/agent/memories/USER.md`, on the workspace PVC. An explicit `pi-memory.dataDir`
+still overrides the default; a custom path outside the PVC is not guaranteed to persist. Other
+memory or dreaming extensions using pi-shared's `resolveHome()` are also affected by
+`PI_AGENT_HOME`; paths that interpolate this variable may resolve differently. Existing memory
+is not automatically migrated; see the backup warning above.
+
+This memory persistence is separate from Pi session persistence: the bridge still starts Pi with
+`--no-session`, so its sessions are not persisted or restored. The Deployment uses `Recreate` to
+avoid overlap during a rollout; it is not a distributed lock. RWO allows multiple Pods on the
+same node, and manual Pod deletion or forced node cleanup can still cause overlapping writers.
 
 **Retention is not a backup.** Deleting the PVC or its backing Longhorn volume, or deleting
 its namespace, can destroy the workspace; the PV's reclaim policy determines what happens to
