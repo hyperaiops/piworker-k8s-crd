@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,7 +46,7 @@ type fakeAgent struct {
 	stdinR  *io.PipeReader
 
 	stopOnce sync.Once
-	stopErr  error
+	stops    atomic.Int32
 }
 
 func newFakeAgent(echo bool) *fakeAgent {
@@ -85,12 +86,12 @@ func (a *fakeAgent) Stdout() io.Reader { return a.stdout }
 func (a *fakeAgent) Stderr() io.Reader { return a.stderr }
 
 func (a *fakeAgent) Stop() error {
+	a.stops.Add(1)
 	a.stopOnce.Do(func() {
 		a.stdin.Close()
 		a.stdinR.Close()
 		a.stdoutW.Close()
 		a.stderrW.Close()
-		a.stopErr = a.stderrW.Close()
 	})
 	return nil
 }
@@ -110,7 +111,6 @@ func newTestServer(t *testing.T, agent AgentFactory, token string, opts func(*Co
 		Addr:            "127.0.0.1:0",
 		Agent:           agent,
 		TokenPath:       tokenPath,
-		MaxSessions:     1,
 		MaxMessageBytes: 1 << 20,
 		Logger:          discardLogger(),
 	}
@@ -298,44 +298,63 @@ func TestSessionRejectsBinary(t *testing.T) {
 	}
 }
 
-func TestSessionLimitOne(t *testing.T) {
-	// First session blocks forever (no echo, stdin never closed).
-	blocker := newFakeAgent(false)
-	var startedMu sync.Mutex
+func TestLatestConnectionReplacesStaleSession(t *testing.T) {
+	// The first session has a live socket but a dead client (half-open TCP).
+	// Its replacement must be admitted, and the old Pi child must be stopped.
+	first := newFakeAgent(false)
+	second := newFakeAgent(true)
+	var mu sync.Mutex
 	started := 0
 	factory := func(ctx context.Context, _ []string) (Agent, error) {
-		startedMu.Lock()
+		mu.Lock()
 		started++
-		startedMu.Unlock()
-		return blocker, nil
+		n := started
+		mu.Unlock()
+		if n == 1 {
+			return first, nil
+		}
+		return second, nil
 	}
 	srv := newTestServer(t, factory, "secret", nil)
-
 	hs := httptest.NewServer(http.HandlerFunc(srv.handleRPC))
 	defer hs.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	url := "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/rpc"
-	c1, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
-		HTTPHeader: authHeader("secret"),
-	})
+	firstConn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: authHeader("secret")})
 	if err != nil {
-		t.Fatalf("dial 1: %v", err)
+		t.Fatalf("dial first: %v", err)
 	}
-	defer c1.Close(websocket.StatusNormalClosure, "done")
+	defer firstConn.Close(websocket.StatusNormalClosure, "done")
+	secondConn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: authHeader("secret")})
+	if err != nil {
+		t.Fatalf("dial replacement: %v", err)
+	}
+	defer secondConn.Close(websocket.StatusNormalClosure, "done")
 
-	// Second connection should be rejected with 409 before upgrade.
-	req, _ := http.NewRequest(http.MethodGet, hs.URL+"/v1/rpc", nil)
-	req.Header.Set("Authorization", "Bearer secret")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("do: %v", err)
+	if err := secondConn.Write(ctx, websocket.MessageText, []byte(`{"id":1,"type":"get_state"}`)); err != nil {
+		t.Fatalf("write replacement: %v", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409, got %d", resp.StatusCode)
+	_, frame, err := secondConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read replacement: %v", err)
+	}
+	if !strings.Contains(string(frame), `"id":1`) {
+		t.Fatalf("replacement frame = %q, want echo", frame)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for first.stops.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if first.stops.Load() == 0 {
+		t.Fatal("predecessor Pi process was not stopped after replacement")
+	}
+	mu.Lock()
+	n := started
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("spawn calls = %d, want 2", n)
 	}
 }
 
@@ -453,5 +472,131 @@ func TestSessionArgsFromQuery(t *testing.T) {
 				t.Fatalf("sessionArgsFromQuery(%q) = %v, want %v", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+// deadOnArrivalAgent closes its pipes immediately, simulating `pi --continue`
+// exiting instantly on a corrupt session file (no frames, no error).
+type deadOnArrivalAgent struct {
+	stdoutR *io.PipeReader
+	stderrR *io.PipeReader
+	stdinW  *io.PipeWriter
+	stdoutW *io.PipeWriter
+	stderrW *io.PipeWriter
+	stopped bool
+}
+
+func newDeadOnArrivalAgent() *deadOnArrivalAgent {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	a := &deadOnArrivalAgent{stdoutR: stdoutR, stderrR: stderrR, stdinW: stdinW, stdoutW: stdoutW, stderrW: stderrW}
+	_ = stdinR.Close()
+	_ = a.stdoutW.Close()
+	_ = a.stderrW.Close()
+	return a
+}
+
+func (a *deadOnArrivalAgent) Stdin() io.Writer  { return a.stdinW }
+func (a *deadOnArrivalAgent) Stdout() io.Reader { return a.stdoutR }
+func (a *deadOnArrivalAgent) Stderr() io.Reader { return a.stderrR }
+func (a *deadOnArrivalAgent) Stop() error {
+	if !a.stopped {
+		a.stopped = true
+		_ = a.stdinW.Close()
+	}
+	return nil
+}
+
+func TestResumeFallbackRestartsWithFreshSession(t *testing.T) {
+	var mu sync.Mutex
+	var calls [][]string
+	factory := func(ctx context.Context, sessionArgs []string) (Agent, error) {
+		mu.Lock()
+		calls = append(calls, append([]string{}, sessionArgs...))
+		first := len(calls) == 1
+		mu.Unlock()
+		if first {
+			return newDeadOnArrivalAgent(), nil
+		}
+		return newFakeAgent(true), nil
+	}
+	srv := newTestServer(t, factory, "secret", nil)
+	hs := httptest.NewServer(http.HandlerFunc(srv.handleRPC))
+	defer hs.Close()
+	url := "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/rpc?session=continue&token=secret"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// Wait for the fallback to swap in the fresh agent; a command sent while
+	// the dead one is still current is silently dropped by design.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(calls)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fallback agent never spawned (calls = %d)", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The fresh-session agent echoes commands back; a round trip proves the
+	// fallback actually serves traffic on the same WebSocket.
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"id":1,"type":"get_state"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_, frame, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !strings.Contains(string(frame), `"id":1`) {
+		t.Fatalf("frame = %q, want the echoed command", frame)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("agent spawn calls = %v, want [resume, fresh]", calls)
+	}
+	if len(calls[0]) == 0 {
+		t.Fatalf("first call = %v, want the resume flags", calls[0])
+	}
+	if len(calls[1]) != 0 {
+		t.Fatalf("second call = %v, want a fresh session (no flags)", calls[1])
+	}
+}
+
+func TestFreshSessionWithoutFramesDoesNotRetry(t *testing.T) {
+	var calls int
+	factory := func(ctx context.Context, sessionArgs []string) (Agent, error) {
+		calls++
+		return newDeadOnArrivalAgent(), nil
+	}
+	srv := newTestServer(t, factory, "secret", nil)
+	hs := httptest.NewServer(http.HandlerFunc(srv.handleRPC))
+	defer hs.Close()
+	url := "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/rpc?token=secret"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	// The dead agent closes the socket; no respawn should happen.
+	_, _, _ = conn.Read(ctx)
+	if calls != 1 {
+		t.Fatalf("agent spawn calls = %d, want exactly 1 (no retry for fresh sessions)", calls)
 	}
 }

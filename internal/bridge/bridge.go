@@ -55,11 +55,6 @@ type Config struct {
 	// clients without an Origin header are always allowed. Empty means no browser clients.
 	AllowedOrigins []string
 
-	// MaxSessions is the maximum number of concurrent active sessions. Each Pi session is
-	// stateful and owns a single subprocess; independent client command streams would
-	// interleave, so the default is one.
-	MaxSessions int
-
 	// MaxMessageBytes caps the size of a single inbound WebSocket message.
 	MaxMessageBytes int64
 
@@ -92,7 +87,7 @@ type Server struct {
 	allowed    map[string]struct{}
 	log        *slog.Logger
 	sessionsMu sync.Mutex
-	active     int
+	active     *websocket.Conn
 	ready      atomicReady
 }
 
@@ -106,9 +101,6 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.TokenPath == "" {
 		return nil, errors.New("bridge: TokenPath is required")
-	}
-	if cfg.MaxSessions < 1 {
-		cfg.MaxSessions = 1
 	}
 	if cfg.MaxMessageBytes < 1 {
 		cfg.MaxMessageBytes = 8 << 20 // 8 MiB default
@@ -238,6 +230,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		mux.HandleFunc("/v1/file/write", s.handleFileWrite)
 		mux.HandleFunc("/v1/template", s.handleTemplate)
 		mux.HandleFunc("/v1/sessions", s.handleSessions)
+		mux.HandleFunc("GET /v1/sessions/{id}", s.handleSessionMessages)
 	}
 
 	srv := &http.Server{
@@ -257,7 +250,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	s.log.Info("bridge listening", "addr", s.cfg.Addr, "max_sessions", s.cfg.MaxSessions)
+	s.log.Info("bridge listening", "addr", s.cfg.Addr)
 	err := srv.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -289,12 +282,6 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
-
-	if !s.acquireSession() {
-		http.Error(w, "agent busy", http.StatusConflict)
-		return
-	}
-	defer s.releaseSession()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// Origin checks are enforced explicitly above for browsers; coder/websocket also
@@ -395,23 +382,8 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	return ok
 }
 
-func (s *Server) acquireSession() bool {
-	s.sessionsMu.Lock()
-	defer s.sessionsMu.Unlock()
-	if s.active >= s.cfg.MaxSessions {
-		return false
-	}
-	s.active++
-	return true
-}
-
-func (s *Server) releaseSession() {
-	s.sessionsMu.Lock()
-	defer s.sessionsMu.Unlock()
-	if s.active > 0 {
-		s.active--
-	}
-}
+// serveSession owns the single active connection. It closes a predecessor and
+// clears the slot when its own connection ends; no separate counter is needed.
 
 func originPatterns(allowed map[string]struct{}) []string {
 	out := make([]string, 0, len(allowed))

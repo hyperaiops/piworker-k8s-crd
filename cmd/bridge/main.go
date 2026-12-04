@@ -42,7 +42,6 @@ func main() {
 		homeDir        string
 		agentDir       string
 		extensionDir   string
-		maxSessions    int
 		maxMsgBytes    int64
 		originsCSV     string
 		envCSV         string
@@ -57,7 +56,6 @@ func main() {
 	flag.StringVar(&homeDir, "home-dir", "/home/pi", "agent HOME / state directory")
 	flag.StringVar(&agentDir, "agent-dir", "", "Pi agent state directory (default <home>/.pi/agent); extensions are loaded from <dir>/extensions")
 	flag.StringVar(&extensionDir, "extension-dir", "/opt/pi-extensions", "image-baked provider extensions linked into the writable agent dir")
-	flag.IntVar(&maxSessions, "max-sessions", 1, "maximum concurrent agent sessions")
 	flag.Int64Var(&maxMsgBytes, "max-message-bytes", 8<<20, "maximum inbound WebSocket message bytes")
 	flag.StringVar(&originsCSV, "allowed-origins", "", "comma-separated allowed browser Origin values")
 	flag.StringVar(&envCSV, "env", "", "comma-separated KEY=VALUE extra environment for the agent")
@@ -113,7 +111,6 @@ func main() {
 		Agent:           agentFactory,
 		TokenPath:       tokenPath,
 		AllowedOrigins:  allowedOrigins,
-		MaxSessions:     maxSessions,
 		MaxMessageBytes: maxMsgBytes,
 		AgentDir:        agentDir,
 		ExtensionDir:    extensionDir,

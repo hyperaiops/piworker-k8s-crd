@@ -28,6 +28,7 @@ func newFileTestServer(t *testing.T) (*Server, *http.ServeMux, string) {
 	mux.HandleFunc("/v1/file/write", srv.handleFileWrite)
 	mux.HandleFunc("/v1/template", srv.handleTemplate)
 	mux.HandleFunc("/v1/sessions", srv.handleSessions)
+	mux.HandleFunc("GET /v1/sessions/{id}", srv.handleSessionMessages)
 	return srv, mux, ws
 }
 
@@ -223,5 +224,59 @@ func TestSessionsRequiresAuth(t *testing.T) {
 	rec := doReq(t, mux, http.MethodGet, "/v1/sessions", nil, "")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("/v1/sessions without token = %d, want 401", rec.Code)
+	}
+}
+
+func TestSessionMessagesReturnsTranscript(t *testing.T) {
+	_, mux, ws := newFileTestServer(t)
+	dirName := escapedWorkspaceDirName(filepath.Clean(ws))
+	dir := filepath.Join(ws, ".pi", "agent", "sessions", dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "01a21191-4429-7db7-9e60-755416e40aa6"
+	content := `{"type":"session","version":3,"id":"` + id + `","cwd":` + strconv.Quote(filepath.Clean(ws)) + `}
+{"type":"model_change","provider":"litellm","modelId":"m"}
+{"type":"message","id":"a1","message":{"role":"user","content":[{"type":"text","text":"帮我做一个首页"}]}}
+{"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"thinking","thinking":"internal chain"},{"type":"text","text":"好的，开始创建"},{"type":"text","text":"完成"}]}}
+{"type":"message","id":"a3","message":{"role":"user","content":[{"type":"text","text":"  "}]}}
+`
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-01T01-02-03-456Z_"+id+".jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doReq(t, mux, http.MethodGet, "/v1/sessions/"+id, nil, "tok")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sessions/{id} = %d: %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Messages []sessionMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Messages) != 2 {
+		t.Fatalf("messages = %+v, want 2 (user + assistant; empty-text user dropped)", body.Messages)
+	}
+	if body.Messages[0].Role != "user" || body.Messages[0].Text != "帮我做一个首页" {
+		t.Fatalf("first message = %+v", body.Messages[0])
+	}
+	if body.Messages[1].Role != "assistant" || body.Messages[1].Text != "好的，开始创建\n完成" {
+		t.Fatalf("assistant message = %+v, want text parts joined, thinking excluded", body.Messages[1])
+	}
+
+	// Unknown id and foreign-cwd file both 404.
+	rec = doReq(t, mux, http.MethodGet, "/v1/sessions/11111111-2222-3333-4444-555555555555", nil, "tok")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown id = %d, want 404", rec.Code)
+	}
+	writeSessionFile(t, ws, dirName, "2026-12-02T04-05-06-789Z_22b32292-5530-8ec8-0f71-866527f51bb7.jsonl", "/home/other/project")
+	rec = doReq(t, mux, http.MethodGet, "/v1/sessions/22b32292-5530-8ec8-0f71-866527f51bb7", nil, "tok")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("foreign session = %d, want 404 (indistinguishable from missing)", rec.Code)
+	}
+	rec = doReq(t, mux, http.MethodGet, "/v1/sessions/"+id, nil, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("without token = %d, want 401", rec.Code)
 	}
 }

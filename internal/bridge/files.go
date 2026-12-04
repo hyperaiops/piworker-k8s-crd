@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
@@ -200,6 +201,10 @@ var sessionFilePattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{
 type sessionEntry struct {
 	ID        string `json:"id"`
 	StartedAt string `json:"startedAt"`
+	// Summary is the first user message of the session, trimmed — so the web
+	// IDE's history list can show what the conversation was about instead of a
+	// bare timestamp. Empty for sessions without user messages yet.
+	Summary string `json:"summary,omitempty"`
 }
 
 // handleSessions lists this workspace's persisted Pi sessions, newest first.
@@ -238,43 +243,202 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].startedAt > candidates[j].startedAt })
 	sessions := make([]sessionEntry, 0, len(candidates))
 	for _, c := range candidates {
-		if sessionFileOwnedByWorkspace(c.path, root) {
-			sessions = append(sessions, sessionEntry{ID: c.id, StartedAt: c.startedAt})
+		if owned, summary := sessionFileSummary(c.path, root); owned {
+			sessions = append(sessions, sessionEntry{ID: c.id, StartedAt: c.startedAt, Summary: summary})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"apiVersion": "v1", "sessions": sessions})
 }
 
-// escapedWorkspaceDirName mirrors Pi's session directory naming: the cwd with
-// each path separator replaced by "-", wrapped in "--" ("/workspace" becomes
-// "--workspace--"). The directory name alone is never trusted — see the cwd
-// check in sessionFileOwnedByWorkspace.
-func escapedWorkspaceDirName(workspaceRoot string) string {
-	return "--" + strings.ReplaceAll(strings.Trim(workspaceRoot, string(filepath.Separator)), string(filepath.Separator), "-") + "--"
-}
+// sessionSummaryMaxLen bounds the returned summary (runes, not bytes) so a
+// pasted file dump in the first message can never bloat the listing.
+const sessionSummaryMaxLen = 80
 
-// sessionFileOwnedByWorkspace reads the first JSONL record of a session file
-// and requires its cwd to equal the workspace root. Reads are bounded: only
-// the first 64 KiB are scanned for the header line.
-func sessionFileOwnedByWorkspace(path, workspaceRoot string) bool {
+// sessionFileSummary reads the first 64 KiB of a session file, verifies the
+// header cwd belongs to the workspace, and extracts the first user message
+// text as a one-line summary. Lines are scanned without allocations beyond the
+// read buffer; multi-part messages use their first text part.
+func sessionFileSummary(path, workspaceRoot string) (bool, string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, ""
 	}
 	defer f.Close()
 	buf := make([]byte, 64<<10)
-	n, err := f.Read(buf)
-	if n == 0 && err != nil {
-		return false
+	n, _ := f.Read(buf)
+	if n == 0 {
+		return false, ""
 	}
-	line, _, _ := strings.Cut(string(buf[:n]), "\n")
+	lines := strings.Split(string(buf[:n]), "\n")
 	var header struct {
 		Cwd string `json:"cwd"`
 	}
-	if json.Unmarshal([]byte(line), &header) != nil {
-		return false
+	if json.Unmarshal([]byte(lines[0]), &header) != nil || filepath.Clean(header.Cwd) != workspaceRoot {
+		return false, ""
 	}
-	return filepath.Clean(header.Cwd) == workspaceRoot
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			// Tolerate a truncated tail (pod killed mid-write): stop scanning
+			// rather than failing the whole file.
+			break
+		}
+		if entry.Type != "message" || entry.Message.Role != "user" {
+			continue
+		}
+		for _, part := range entry.Message.Content {
+			if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+				return true, oneLine(part.Text, sessionSummaryMaxLen)
+			}
+		}
+		return true, ""
+	}
+	return true, ""
+}
+
+// oneLine collapses whitespace and truncates to max runes with an ellipsis.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > max {
+		return string(runes[:max-1]) + "…"
+	}
+	return s
+}
+
+// --- /v1/sessions/{id} --------------------------------------------------------
+
+type sessionMessage struct {
+	Role string `json:"role"` // "user" | "assistant"
+	Text string `json:"text"`
+}
+
+// sessionMessagesCap bounds the transcript returned for one session so a huge
+// history can never exhaust bridge memory; the IDE shows the most recent part.
+const sessionMessagesCap = 500
+
+// handleSessionMessages returns the user/assistant transcript of one session.
+// The id must name a file inside this workspace's session directory that also
+// passes the cwd ownership check — same rules as the listing.
+func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
+	if !s.authFile(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !uuidPattern.MatchString(id) {
+		writeErr(w, http.StatusBadRequest, "BAD_SESSION_ID", "无效的会话 ID。")
+		return
+	}
+	root := filepath.Clean(s.cfg.WorkspaceDir)
+	dir := filepath.Join(root, ".pi", "agent", "sessions", escapedWorkspaceDirName(root))
+	dirents, err := os.ReadDir(dir)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "SESSION_NOT_FOUND", "会话不存在。")
+		return
+	}
+	var path string
+	for _, d := range dirents {
+		m := sessionFilePattern.FindStringSubmatch(d.Name())
+		if m != nil && strings.EqualFold(m[2], id) {
+			path = filepath.Join(dir, d.Name())
+			break
+		}
+	}
+	if path == "" {
+		writeErr(w, http.StatusNotFound, "SESSION_NOT_FOUND", "会话不存在。")
+		return
+	}
+	messages, owned := readSessionMessages(path, root)
+	if !owned {
+		writeErr(w, http.StatusNotFound, "SESSION_NOT_FOUND", "会话不存在。")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apiVersion": "v1", "sessionId": id, "messages": messages})
+}
+
+// readSessionMessages streams a session file line by line and projects its
+// user/assistant messages (text parts only — thinking blocks and tool calls
+// stay out of the transcript). Returns owned=false when the header cwd check
+// fails, so a foreign session file is indistinguishable from a missing one.
+func readSessionMessages(path, workspaceRoot string) ([]sessionMessage, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 256*1024), 4*1024*1024)
+
+	owned := false
+	messages := make([]sessionMessage, 0, 64)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			Cwd     string `json:"cwd"`
+			Message struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &entry) != nil {
+			// Tolerate a truncated tail (pod killed mid-write): keep what parsed.
+			break
+		}
+		if !owned {
+			if entry.Type != "session" || filepath.Clean(entry.Cwd) != workspaceRoot {
+				return nil, false
+			}
+			owned = true
+			continue
+		}
+		if entry.Type != "message" || (entry.Message.Role != "user" && entry.Message.Role != "assistant") {
+			continue
+		}
+		var parts []string
+		for _, part := range entry.Message.Content {
+			if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+				parts = append(parts, part.Text)
+			}
+		}
+		if len(parts) > 0 {
+			messages = append(messages, sessionMessage{Role: entry.Message.Role, Text: strings.Join(parts, "\n")})
+		}
+	}
+	if !owned {
+		return nil, false
+	}
+	if len(messages) > sessionMessagesCap {
+		messages = messages[len(messages)-sessionMessagesCap:]
+	}
+	return messages, true
+}
+
+// escapedWorkspaceDirName mirrors Pi's session directory naming: the cwd with
+// each path separator replaced by "-", wrapped in "--" ("/workspace" becomes
+// "--workspace--"). The directory name alone is never trusted — see the cwd
+// check in sessionFileSummary.
+func escapedWorkspaceDirName(workspaceRoot string) string {
+	return "--" + strings.ReplaceAll(strings.Trim(workspaceRoot, string(filepath.Separator)), string(filepath.Separator), "-") + "--"
 }
 
 // --- /v1/files --------------------------------------------------------------
